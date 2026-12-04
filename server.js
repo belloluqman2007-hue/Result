@@ -3797,6 +3797,13 @@ app.get("/search-result/:studentId", publishResultGate, (req, res) => { // CHANG
 
     connection.query(sql, params, (err, currentTermResults) => {
         if (err) {
+            /* Mid-migration / fresh databases may not have the results
+               table yet - answer an honest empty list instead of a 500
+               the page cannot act on. */
+            if (err.code === "ER_NO_SUCH_TABLE") {
+                console.log("search-result: results table not ready yet - answering []");
+                return res.json([]);
+            }
             console.log(err);
             return res.status(500).json({ message: "Database Error" });
         }
@@ -3823,7 +3830,7 @@ app.get("/search-result/:studentId", publishResultGate, (req, res) => { // CHANG
             const priorSql = "SELECT * FROM results WHERE (TRIM(student_id) = TRIM(?) OR LOWER(TRIM(student_id)) = LOWER(TRIM(?))) AND session = ? AND term IN ('1st Term','2nd Term')";
 
             connection.query(priorSql, [studentId, studentId, session], (err2, priorResults) => {
-                if (err2) {
+                if (err2 && err2.code !== "ER_NO_SUCH_TABLE") {
                     console.log(err2);
                     return res.status(500).json({ message: "Database Error" });
                 }
@@ -4013,7 +4020,7 @@ app.get("/student-position/:studentId", portalOwnerGate, (req, res) => { // CHAN
            AND TRIM(term) = TRIM(?) AND TRIM(session) = TRIM(?)`,
         [studentId, studentId, term, session],
         (err, ownRows) => {
-            if (err) {
+            if (err && err.code !== "ER_NO_SUCH_TABLE") {
                 console.log(err);
                 return res.status(500).json({ message: "Database Error" });
             }
@@ -4025,7 +4032,7 @@ app.get("/student-position/:studentId", portalOwnerGate, (req, res) => { // CHAN
                          FROM results WHERE session = ? AND ${termFilter}`;
             const params = term === "3rd Term" ? [session] : [session, term];
             connection.query(sql, params, (err2, rows) => {
-                if (err2) {
+                if (err2 && err2.code !== "ER_NO_SUCH_TABLE") {
                     console.log(err2);
                     return res.status(500).json({ message: "Database Error" });
                 }
@@ -4065,6 +4072,10 @@ app.get("/student/:studentId", portalOwnerGate, (req, res) => { // CHANGED (pack
     connection.query(sql, [studentId, studentId], (err, results) => {
 
         if (err) {
+            if (err.code === "ER_NO_SUCH_TABLE") {
+                console.log("/student/:id: students table not ready yet - answering []");
+                return res.json([]);
+            }
             console.log(err);
             res.status(500).json({ message: "Database Error" });
         } else {
@@ -4088,6 +4099,7 @@ app.get("/signatures", (req, res) => {
     if (!isStaff && !isPortal) return res.status(401).json({ message: "Not logged in" });
     connection.query("SELECT role, signature_path FROM signatures", (err, rows) => {
         if (err) {
+            if (err.code === "ER_NO_SUCH_TABLE") return res.json([]); // not ready yet
             console.log(err);
             return res.status(500).json({ message: "Database Error" });
         }
@@ -4178,6 +4190,7 @@ app.get("/class-signatures", (req, res) => {
         "SELECT class_name, signature_path FROM class_teacher_signatures ORDER BY class_name",
         (err, rows) => {
             if (err) {
+                if (err.code === "ER_NO_SUCH_TABLE") return res.json([]); // not ready yet
                 console.log(err);
                 return res.status(500).json({ message: "Database Error" });
             }
