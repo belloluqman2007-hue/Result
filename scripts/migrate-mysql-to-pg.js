@@ -92,7 +92,15 @@ async function main() {
     console.log("== MySQL -> PostgreSQL migration ==");
 
     /* ---------- connect to MySQL ---------- */
-    const my = await mysql.createConnection(MYSQL_URL);
+    /* Aiven MySQL requires TLS. mysql2 does NOT read ssl-mode from the URL
+       query string, so force SSL for every remote host (harmless when the
+       server happens to allow plaintext, required when it does not). */
+    const myUrl = new URL(MYSQL_URL);
+    const myHost = (myUrl.hostname || "").toLowerCase();
+    const mySsl = ["localhost", "127.0.0.1", "::1"].includes(myHost)
+        ? undefined
+        : { rejectUnauthorized: false };
+    const my = await mysql.createConnection({ uri: MYSQL_URL, ssl: mySsl });
     await my.connect();
     const [dbRows] = await my.query("SELECT DATABASE() AS db");
     const sourceDb = dbRows[0].db;
