@@ -134,17 +134,14 @@ function createRememberService(db, options) {
                 validator_hash CHAR(64) NOT NULL,
                 subject_kind VARCHAR(16) NOT NULL,
                 subject_id VARCHAR(64) NOT NULL,
-                username VARCHAR(191) NOT NULL DEFAULT '',
-                role VARCHAR(32) NOT NULL DEFAULT '',
+                username CITEXT NOT NULL DEFAULT '',
+                role CITEXT NOT NULL DEFAULT '',
                 label VARCHAR(120) NOT NULL DEFAULT '',
                 user_agent VARCHAR(255) NOT NULL DEFAULT '',
                 ip VARCHAR(64) NOT NULL DEFAULT '',
                 created_at BIGINT NOT NULL,
                 last_used_at BIGINT NOT NULL,
-                expires_at BIGINT NOT NULL,
-                KEY idx_remember_subject (subject_kind, subject_id),
-                KEY idx_remember_expiry (expires_at)
-            ) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+                expires_at BIGINT NOT NULL); CREATE INDEX IF NOT EXISTS idx_remember_subject ON auth_remember_tokens (subject_kind, subject_id); CREATE INDEX IF NOT EXISTS idx_remember_expiry ON auth_remember_tokens (expires_at)`,
             (err) => {
                 creating = false;
                 if (err) {

@@ -11,6 +11,10 @@ services:
         value: production
       - key: PORT
         value: 3000
+      - key: DATABASE_URL
+        sync: false
+      # Legacy keys kept so the old dashboard values keep working; the app
+      # now reads DATABASE_URL (postgres://...) - see .env.example.
       - key: DB_HOST
         sync: false
       - key: DB_PORT
