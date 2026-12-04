@@ -66,6 +66,45 @@ function amsCumulativeTotal(result, firstTotal, secondTotal, thirdTotal) {
     }, 0);
 }
 
+/* Render's free tier sleeps when nobody visits for a while: the FIRST
+   request after a pause can come back as an HTML "waking up" page
+   (502/503) or a transient network error - the internet is fine, the
+   server is just starting. Retry those a few times before giving up
+   (2.5s apart, ~10s total - a cold start finishes inside that window).
+   Real answers (publish gate, database problem) come back as JSON and
+   are surfaced exactly as the server said, without retries. */
+function amsFetchJsonRetry(url, tries) {
+    tries = tries || 4;
+    function attempt(n) {
+        return fetch(url).then(function (response) {
+            return response.json().then(function (body) {
+                if (!response.ok) {
+                    var err = new Error((body && body.message) || ("Server error " + response.status));
+                    err.serverMessage = true;
+                    throw err;
+                }
+                return body;
+            }, function () {
+                /* body was not JSON - a wake-up/proxy error page */
+                var err = new Error("Server error " + response.status);
+                err.transient = response.status >= 500;
+                throw err;
+            });
+        }, function () {
+            var err = new Error("Network error");
+            err.transient = true;
+            throw err;
+        }).catch(function (err) {
+            if (err.transient && n < tries) {
+                return new Promise(function (done) { setTimeout(done, 2500); })
+                    .then(function () { return attempt(n + 1); });
+            }
+            throw err;
+        });
+    }
+    return attempt(1);
+}
+
 function searchResult() {
 
     let studentId = document.getElementById("searchId").value;
@@ -79,17 +118,7 @@ function searchResult() {
 
     const isThirdTerm = term === "3rd Term";
 
-    fetch(`/search-result/${studentId}?term=${encodeURIComponent(term)}&session=${encodeURIComponent(session)}`)
-        .then(response => {
-            /* The route answers JSON even when it fails (missing table,
-               publish gate...). Only a truly broken reply falls back here. */
-            if (!response.ok) {
-                return response.json()
-                    .then(body => { throw Object.assign(new Error(body.message || "Server error"), { serverMessage: true }); })
-                    .catch(e => { if (e.serverMessage) throw e; throw new Error("Server error " + response.status); });
-            }
-            return response.json();
-        })
+    amsFetchJsonRetry(`/search-result/${studentId}?term=${encodeURIComponent(term)}&session=${encodeURIComponent(session)}`)
         .then(data => {
             if (!Array.isArray(data)) {
                 /* e.g. the publish gate or a database problem - say WHAT,
@@ -186,10 +215,16 @@ function searchResult() {
                 document.getElementById("reportLevel").textContent = "STUDENT REPORT SHEET كشف درجات الطّالب (الابتدائيّة)";
             }
 
-            fetch(`/student-position/${studentId}?className=${encodeURIComponent(data[0].class_name)}&term=${encodeURIComponent(data[0].term)}&session=${encodeURIComponent(data[0].session)}`)
-                .then(response => response.json())
+            amsFetchJsonRetry(`/student-position/${studentId}?className=${encodeURIComponent(data[0].class_name)}&term=${encodeURIComponent(data[0].term)}&session=${encodeURIComponent(data[0].session)}`)
                 .then(positionData => {
-                    let position = positionData.position;
+                    const position = positionData && positionData.position;
+
+                    /* No ranking rows (fresh database, other pupils not
+                       copied yet) - show the placeholder, never "0th". */
+                    if (!position || position < 1) {
+                        amsSetCellText("studentPosition", "-");
+                        return;
+                    }
 
                     let suffix = "th";
 
@@ -198,7 +233,8 @@ function searchResult() {
                     else if (position == 3) suffix = "rd";
 
                     document.getElementById("studentPosition").textContent = position + suffix;
-                });
+                })
+                .catch(() => {}); /* position is cosmetic - never break the sheet */
 
             /* NEW (owner request): this term's attendance on the report
                sheet. Read-only summary behind the same publish gate as
@@ -208,8 +244,7 @@ function searchResult() {
                always in the sheet (fixed height), so the one-page print
                fit measurement is identical whether or not this has
                answered yet. */
-            fetch(`/report-attendance/${encodeURIComponent(data[0].student_id)}?term=${encodeURIComponent(data[0].term)}&session=${encodeURIComponent(data[0].session)}&className=${encodeURIComponent(data[0].class_name)}`)
-                .then(response => response.ok ? response.json() : null)
+            amsFetchJsonRetry(`/report-attendance/${encodeURIComponent(data[0].student_id)}?term=${encodeURIComponent(data[0].term)}&session=${encodeURIComponent(data[0].session)}&className=${encodeURIComponent(data[0].class_name)}`)
                 .catch(() => null)
                 .then(att => {
                     const t = amsAttendanceText(att);
@@ -217,7 +252,7 @@ function searchResult() {
                     amsSetCellText("studentAbsentLate", t.absentLate);
                 });
 
-            fetch(`/student/${studentId}`)
+            amsFetchJsonRetry(`/student/${studentId}`)
                 .then(response => response.json())
                 .then(studentData => {
                     const photo = document.getElementById("studentPhoto");
@@ -237,9 +272,11 @@ function searchResult() {
             // to THIS student's class; the shared Class Teacher signature
             // stays as the fallback for classes with nothing assigned.
             // Layout/image placement is untouched - only WHICH image shows.
+            /* Signatures are cosmetic: any failure leaves them blank but
+               must NEVER alert over a successfully fetched result. */
             Promise.all([
-                fetch("/signatures").then(r => r.json()),
-                fetch("/class-signatures").then(r => r.json()).catch(() => [])
+                amsFetchJsonRetry("/signatures").catch(() => []),
+                amsFetchJsonRetry("/class-signatures").catch(() => [])
             ])
                 .then(([signatures, classSigs]) => {
                     const classTeacherImg = document.getElementById("classTeacherSignature");

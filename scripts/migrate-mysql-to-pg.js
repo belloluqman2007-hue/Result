@@ -159,7 +159,9 @@ async function main() {
     console.log("Tables to migrate:", tableNames.join(", "));
 
     let totalRows = 0;
+    const failedTables = [];
     for (const tbl of tableNames) {
+      try {
         /* ---- read schema ---- */
         const [cols] = await my.query(
             "SELECT COLUMN_NAME, COLUMN_TYPE, DATA_TYPE, IS_NULLABLE, COLUMN_DEFAULT, EXTRA " +
@@ -261,6 +263,13 @@ async function main() {
             );
         }
         console.log("  " + tbl + ": " + copied + " rows" + (autoCols.length ? " (identity restarted)" : ""));
+      } catch (e) {
+        /* ONE odd table must never block the rest (a previous run died on
+           the classes table and results/students/users were never copied).
+           Log it, keep going, and report it in the summary. */
+        console.log("  " + tbl + ": FAILED - " + (e.message || e));
+        failedTables.push(tbl);
+      }
     }
 
     /* ---------- summary ---------- */
@@ -268,6 +277,15 @@ async function main() {
         "SELECT count(*) AS n FROM information_schema.tables WHERE table_schema = current_schema()"
     );
     console.log("------------------------------------------------------------");
+    if (failedTables.length) {
+        console.log("Finished with " + failedTables.length + " table(s) that could NOT be copied:");
+        console.log("  " + failedTables.join(", "));
+        console.log("Everything else was copied fine. Re-run this same command to retry");
+        console.log("just the failed ones - tables that already copied are replaced fresh,");
+        console.log("never duplicated.");
+        await my.end(); await pgClient.end();
+        process.exit(1);
+    }
     console.log("Migration complete in " + Math.round((Date.now() - t0) / 1000) + "s: " +
         tableNames.length + " tables, " + totalRows + " rows, " +
         verify[0].n + " tables verified in PostgreSQL.");
