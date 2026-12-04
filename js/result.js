@@ -80,8 +80,25 @@ function searchResult() {
     const isThirdTerm = term === "3rd Term";
 
     fetch(`/search-result/${studentId}?term=${encodeURIComponent(term)}&session=${encodeURIComponent(session)}`)
-        .then(response => response.json())
+        .then(response => {
+            /* The route answers JSON even when it fails (missing table,
+               publish gate...). Only a truly broken reply falls back here. */
+            if (!response.ok) {
+                return response.json()
+                    .then(body => { throw Object.assign(new Error(body.message || "Server error"), { serverMessage: true }); })
+                    .catch(e => { if (e.serverMessage) throw e; throw new Error("Server error " + response.status); });
+            }
+            return response.json();
+        })
         .then(data => {
+            if (!Array.isArray(data)) {
+                /* e.g. the publish gate or a database problem - say WHAT,
+                   instead of the misleading "Error fetching result." */
+                alert(data && data.message
+                    ? "Could not load this result: " + data.message
+                    : "Could not load this result - please try again in a moment.");
+                return;
+            }
 
             let table = document.getElementById("resultTable");
             let found = data.length > 0;
@@ -381,7 +398,9 @@ function searchResult() {
         })
         .catch(error => {
             console.log(error);
-            alert("Error fetching result.");
+            alert(error && error.serverMessage
+                ? "Could not load this result: " + error.message
+                : "Error fetching result. Check your connection and try again.");
         });
 }
 

@@ -1390,3 +1390,53 @@ nav a{
 .rcpzip .signature-img{ max-height:32px; }
 .rcpzip .signature-box p{ margin:1px 0; font-size:10px; }
 .rcpzip .signature-box strong{ font-size:11px; }
+
+/* ------------------------------------------------------------------
+   ONE-PAGE CAPTURE TIGHTENING (ams-tight1/2/3).
+   When a card's real content is taller than the A4-proportion stage
+   (1158px at 794px width), the PDF fitter used to shrink the WHOLE
+   card onto one page: the sheet came out narrow, floating on the page
+   with big empty bands left and right ("content too small / shrunk").
+   These capture-only skins compress vertical spacing FIRST, so the
+   card still fills the full printable width and the PDF needs little
+   or no scaling. They never touch the on-screen report or real print.
+   Applied by window.amsTightenForA4() before html2canvas runs; each
+   level steps down cell padding / row font ~8%, header + sections too. */
+.rcpzip.ams-tight1 #resultTable th,
+.rcpzip.ams-tight1 #resultTable td{ padding:4px 7px; font-size:11.5px; line-height:1.25; }
+.rcpzip.ams-tight1 #resultTable.cumulative-view th,
+.rcpzip.ams-tight1 #resultTable.cumulative-view td{ padding:3px 5px; font-size:10px; }
+.rcpzip.ams-tight1 .student-info-table td{ padding:3.5px 8px; font-size:11px; }
+.rcpzip.ams-tight1 .report-header{ padding:10px 18px; }
+.rcpzip.ams-tight1 .school-logo{ width:56px; height:56px; }
+.rcpzip.ams-tight1 .student-passport{ width:56px; height:70px; min-width:56px; min-height:70px; }
+.rcpzip.ams-tight1 .summary-table td{ padding:4px 7px; font-size:11px; }
+.rcpzip.ams-tight1 .signature-section{ margin:6px 20px 8px; padding-top:5px; }
+.rcpzip.ams-tight1 .signature-img{ max-height:28px; }
+.rcpzip.ams-tight1 .report-container > h3:first-of-type{ margin-top:6px; }
+
+.rcpzip.ams-tight2 #resultTable th,
+.rcpzip.ams-tight2 #resultTable td{ padding:3.5px 6px; font-size:11px; line-height:1.2; }
+.rcpzip.ams-tight2 #resultTable.cumulative-view th,
+.rcpzip.ams-tight2 #resultTable.cumulative-view td{ padding:2.5px 4px; font-size:9.5px; }
+.rcpzip.ams-tight2 .student-info-table td{ padding:3px 7px; font-size:10.5px; }
+.rcpzip.ams-tight2 .report-header{ padding:8px 14px; }
+.rcpzip.ams-tight2 .school-logo{ width:48px; height:48px; }
+.rcpzip.ams-tight2 .student-passport{ width:48px; height:60px; min-width:48px; min-height:60px; }
+.rcpzip.ams-tight2 .summary-table td{ padding:3.5px 6px; font-size:10.5px; }
+.rcpzip.ams-tight2 .signature-section{ margin:5px 16px 6px; padding-top:4px; }
+.rcpzip.ams-tight2 .signature-img{ max-height:24px; }
+.rcpzip.ams-tight2 .report-container h3{ font-size:11px; margin-bottom:3px; }
+
+.rcpzip.ams-tight3 #resultTable th,
+.rcpzip.ams-tight3 #resultTable td{ padding:3px 5px; font-size:10.5px; line-height:1.15; }
+.rcpzip.ams-tight3 #resultTable.cumulative-view th,
+.rcpzip.ams-tight3 #resultTable.cumulative-view td{ padding:2px 4px; font-size:9px; }
+.rcpzip.ams-tight3 .student-info-table td{ padding:2.5px 6px; font-size:10px; }
+.rcpzip.ams-tight3 .report-header{ padding:7px 12px; }
+.rcpzip.ams-tight3 .school-logo{ width:42px; height:42px; }
+.rcpzip.ams-tight3 .student-passport{ width:42px; height:52px; min-width:42px; min-height:52px; }
+.rcpzip.ams-tight3 .summary-table td{ padding:3px 5px; font-size:10px; }
+.rcpzip.ams-tight3 .signature-section{ margin:4px 14px 5px; padding-top:3px; }
+.rcpzip.ams-tight3 .signature-img{ max-height:20px; }
+.rcpzip.ams-tight3 .report-container h3{ font-size:10.5px; margin-bottom:2px; }

@@ -490,6 +490,13 @@
 
                     await window.amsWaitForImages(card, 4000);
 
+                    /* ONE-PAGE CAPTURE FIT: compress the card to the A4
+                       proportion BEFORE capture, so the PDF fitter keeps
+                       the sheet at FULL page width on ONE page instead of
+                       shrinking it into a small centred card with blank
+                       bands ("content too small / shrunk"). */
+                    if (window.amsTightenForA4) window.amsTightenForA4(card);
+
                     /* FIX (pack 37): the zip is built on phones - tell
                        html2canvas to lay the card out as if the window
                        were 1400px wide, so mobile media queries can
@@ -512,6 +519,7 @@
                         card = window.amsBuildReportCard(pack, lastSheet.term, lastSheet.session);
                         stage.appendChild(card);
                         await window.amsWaitForImages(card, 4000);
+                        if (window.amsTightenForA4) window.amsTightenForA4(card);
                         canvas = await html2canvas(card, {
                             scale: 1.6,
                             backgroundColor: "#ffffff",

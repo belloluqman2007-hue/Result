@@ -3798,7 +3798,7 @@ app.get("/search-result/:studentId", publishResultGate, (req, res) => { // CHANG
     connection.query(sql, params, (err, currentTermResults) => {
         if (err) {
             console.log(err);
-            return res.status(500).send("Database Error");
+            return res.status(500).json({ message: "Database Error" });
         }
 
         // CHANGED (pack 112): one row per term+session+subject (newest wins),
@@ -3825,7 +3825,7 @@ app.get("/search-result/:studentId", publishResultGate, (req, res) => { // CHANG
             connection.query(priorSql, [studentId, studentId, session], (err2, priorResults) => {
                 if (err2) {
                     console.log(err2);
-                    return res.status(500).send("Database Error");
+                    return res.status(500).json({ message: "Database Error" });
                 }
 
                 const firstTermBySubject = {};
@@ -4015,7 +4015,7 @@ app.get("/student-position/:studentId", portalOwnerGate, (req, res) => { // CHAN
         (err, ownRows) => {
             if (err) {
                 console.log(err);
-                return res.status(500).send("Database Error");
+                return res.status(500).json({ message: "Database Error" });
             }
             const ownClasses = (ownRows || []).map(r => r.class_name).filter(Boolean);
             const resolvedClass = ownClasses.find(c => classNamesMatch(c, className)) || ownClasses[0] || className;
@@ -4027,7 +4027,7 @@ app.get("/student-position/:studentId", portalOwnerGate, (req, res) => { // CHAN
             connection.query(sql, params, (err2, rows) => {
                 if (err2) {
                     console.log(err2);
-                    return res.status(500).send("Database Error");
+                    return res.status(500).json({ message: "Database Error" });
                 }
                 // JS-side class filter: tashkeel / spacing differences in
                 // other students' class names never hide ranking rows.
@@ -4066,7 +4066,7 @@ app.get("/student/:studentId", portalOwnerGate, (req, res) => { // CHANGED (pack
 
         if (err) {
             console.log(err);
-            res.status(500).send("Database Error");
+            res.status(500).json({ message: "Database Error" });
         } else {
             res.json(results || []);
         }
@@ -4089,7 +4089,7 @@ app.get("/signatures", (req, res) => {
     connection.query("SELECT role, signature_path FROM signatures", (err, rows) => {
         if (err) {
             console.log(err);
-            return res.status(500).send("Database Error");
+            return res.status(500).json({ message: "Database Error" });
         }
         res.json(rows);
     });
@@ -4179,7 +4179,7 @@ app.get("/class-signatures", (req, res) => {
         (err, rows) => {
             if (err) {
                 console.log(err);
-                return res.status(500).send("Database Error");
+                return res.status(500).json({ message: "Database Error" });
             }
             res.json(rows);
         }
