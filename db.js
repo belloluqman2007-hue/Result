@@ -81,6 +81,35 @@ function getPoolConfig() {
 
 let pool = new pg.Pool(getPoolConfig());
 
+/* ---------- one-time extension bootstrap ----------------------------- */
+/* The schema uses CITEXT (case-insensitive identifiers, the MySQL
+   utf8mb4_unicode_ci story). Nothing else guarantees the extension exists
+   on a fresh database, so EVERY query path below waits once for this.
+   Failure is never fatal here: if the database is still warming up the
+   gate resets itself and retries on the next query; if the user truly
+   lacks CREATE rights the DDL fails with its own clear error afterwards. */
+let extensionsReady = null;
+function ensureExtensions() {
+    if (extensionsReady) return extensionsReady;
+    extensionsReady = (async function () {
+        try {
+            await pool.query("CREATE EXTENSION IF NOT EXISTS citext");
+            await pool.query("CREATE EXTENSION IF NOT EXISTS pg_trgm").catch(function () {});
+            return true;
+        } catch (e) {
+            if (isDisconnectError(e)) {
+                extensionsReady = null; // database not ready yet - retry on next query
+            } else {
+                console.warn("Extension bootstrap notice:", (e && (e.code || e.message)) || e);
+                console.warn("  -> citext is required for table creation. Run this once on your PostgreSQL service:");
+                console.warn("     CREATE EXTENSION citext;");
+            }
+            return false;
+        }
+    })();
+    return extensionsReady;
+}
+
 /* ---------- SQL translation helpers -------------------------------- */
 
 // "?" -> "$1, $2, ..." (the final assembled string is translated, so
@@ -206,7 +235,7 @@ function runQuery(sql, params, cb) {
             if (cb) cb(err);
         });
     }
-    attemptQuery(3);
+    ensureExtensions().then(function () { attemptQuery(3); });
 }
 
 // mysql2 returned rows for reads and a single OkPacket for writes; keep that.
@@ -229,7 +258,8 @@ function shapeResult(kind, result, wantReturning) {
 const wrappedPool = {
     query: function (sql, params, cb) { return runQuery(sql, params, cb); },
     getConnection: function (cb) {
-        pool.connect(function (err, client, done) {
+        ensureExtensions().then(function () {
+            pool.connect(function (err, client, done) {
             if (err) { err = mapError(err); return cb && cb(err); }
             const wrapped = {
                 query: function (sql2, params2, cb2) {
@@ -260,6 +290,7 @@ const wrappedPool = {
             };
             if (cb) cb(null, wrapped);
         });
+        });
     },
     on: function (ev, handler) { return pool.on(ev, handler); },
     end: function (cb) { return pool.end(cb); },
@@ -279,9 +310,11 @@ wrappedPool.createStandaloneConnection = function () {
     const client = new pg.Client(cfg);
     const conn = {
         connect: function (cb) {
-            client.connect(function (err) {
-                if (err) return cb && cb(mapError(err));
-                if (cb) cb(null);
+            ensureExtensions().then(function () {
+                client.connect(function (err) {
+                    if (err) return cb && cb(mapError(err));
+                    if (cb) cb(null);
+                });
             });
         },
         query: function (sql, params, cb) {
