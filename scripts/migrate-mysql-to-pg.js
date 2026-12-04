@@ -142,7 +142,7 @@ async function main() {
     const pgClient = new pg.Client(pgConnectOptions());
     await pgClient.connect();
     await pgClient.query("CREATE EXTENSION IF NOT EXISTS pg_trgm").catch(() => {});
-    console.log("Connected to PostgreSQL target database:", targetDb);
+    console.log("Connected to PostgreSQL target database:", urlDb);
 
     /* ---------- step 2: enumerate MySQL tables ---------- */
     const [tables] = await my.query(
@@ -246,7 +246,7 @@ async function main() {
             );
             const max = mx && mx[0] && mx[0].m != null ? Number(mx[0].m) : null;
             await pgClient.query(
-                "SELECT setval(pg_get_serial_sequence(" + q(tbl) + ", " + q(ac) + "), $1, $2)",
+                "SELECT setval(pg_get_serial_sequence('" + String(tbl).replace(/'/g, "''") + "', '" + String(ac).replace(/'/g, "''") + "'), $1, $2)",
                 [max == null ? 1 : max, max != null]
             );
         }
