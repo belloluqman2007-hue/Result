@@ -453,6 +453,39 @@
         return stage;
     }
 
+    /* ------------------------------------------------------------------
+       ONE-PAGE CAPTURE FIT (used by the class ZIP + portal download).
+       The staged card must be A4-proportioned (1158px tall at 794px
+       width) BEFORE html2canvas runs. Taller cards made the PDF fitter
+       scale the whole sheet down: a small card floating mid-page with
+       wide blank bands - the owner's "too small / shrunk" complaint.
+       This measures the card and compresses vertical spacing in steps
+       (css .rcpzip.ams-tight1..3); if real content is STILL taller
+       after the tightest skin, a final uniform zoom lands it exactly
+       on the target - the card keeps the FULL printable width and the
+       PDF renders one normal-looking page (no bands, no multi-page). */
+    window.amsTightenForA4 = function (card) {
+        if (!card || !card.getBoundingClientRect) return;
+        const stageW = card.getBoundingClientRect().width || 794;
+        /* 1158px = the .rcpzip A4-proportion height at 794px width
+           (794 × 277/190). Scale the target if a custom width is used. */
+        const target = Math.round(1158 * (stageW / 794));
+        let h = card.getBoundingClientRect().height;
+        if (!h || h <= target) return;
+        ["ams-tight1", "ams-tight2", "ams-tight3"].forEach(function (lv) {
+            if (h <= target) return;
+            card.classList.add(lv);
+            h = card.getBoundingClientRect().height;
+        });
+        if (h > target) {
+            /* Genuine overflow (huge subject list): uniform zoom, same
+               visual language as the print skin's --ams-print-zoom, so
+               the capture is exactly one page at full width. */
+            const z = target / h;
+            if (z >= 0.5) card.style.zoom = String(z);
+        }
+    };
+
     /* Capture a report-card element to a canvas at a fixed desktop width,
        using the official full-page skin, so ZIP/portal PDFs have the same
        arrangement and proportions as the real printed result.
@@ -466,6 +499,7 @@
         stage.appendChild(clone);
         return window.amsWaitForImages(clone, opts.timeout || 4000)
             .then(function () {
+                window.amsTightenForA4(clone);
                 return window.html2canvas(clone, {
                     scale: opts.scale || 2,
                     backgroundColor: "#ffffff",
