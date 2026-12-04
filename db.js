@@ -45,13 +45,27 @@ function getPoolConfig() {
         keepAlive: true,
         keepAliveInitialDelay: 8000
     };
-    const localTls = /sslmode=disable/i;
     const isLocal = (h) => h === "localhost" || h === "127.0.0.1" || h === "::1";
     if (dbUrl) {
         let host = "unknown";
         try { host = new URL(dbUrl).hostname; } catch (e) {}
-        const ssl = (localTls.test(dbUrl) || isLocal(host)) ? false : { rejectUnauthorized: false };
-        return Object.assign({ connectionString: dbUrl, ssl: ssl }, base);
+        /* pg-connection-string treats sslmode=require as CERTIFICATE-VERIFYING
+           TLS, and its parsed ssl object overrides the explicit one below -
+           Aiven's certificate chain is not in Node's trust store, so that
+           fails with "self-signed certificate in certificate chain". Strip
+           the flag from the URL and control TLS purely through the explicit
+           ssl object: encrypted, but not chain-verified (what Aiven's own
+           Node.js examples do). */
+        let cs = dbUrl;
+        try {
+            const u = new URL(dbUrl);
+            u.searchParams.delete("sslmode");
+            u.searchParams.delete("ssl_mode");
+            cs = u.toString();
+        } catch (e) {}
+        const tlsOff = process.env.PGSSL === "false" || /sslmode=disable/i.test(dbUrl) || isLocal(host);
+        const ssl = tlsOff ? false : { rejectUnauthorized: false };
+        return Object.assign({ connectionString: cs, ssl: ssl }, base);
     }
     const host = process.env.PGHOST || process.env.DB_HOST || "localhost";
     const ssl = (process.env.PGSSL === "false" || isLocal(host)) ? false : { rejectUnauthorized: false };

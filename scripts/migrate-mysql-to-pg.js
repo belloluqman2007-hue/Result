@@ -107,9 +107,25 @@ async function main() {
     console.log("Connected to MySQL database:", sourceDb);
 
     /* ---------- connect to PostgreSQL ---------- */
+    /* Same TLS rule as db.js: Aiven's certificate chain is not in Node's
+       trust store, and the URL's sslmode=require would override our ssl
+       object with certificate-verifying TLS ("self-signed certificate in
+       certificate chain"). Strip the flag; keep TLS on, unverified. */
+    const pgConnectOptions = () => {
+        let cs = PG_URL;
+        try {
+            const u = new URL(PG_URL);
+            u.searchParams.delete("sslmode");
+            u.searchParams.delete("ssl_mode");
+            cs = u.toString();
+        } catch (e) {}
+        const tlsOff = process.env.PGSSL === "false" || /sslmode=disable/i.test(PG_URL);
+        return { connectionString: cs, ssl: tlsOff ? false : { rejectUnauthorized: false } };
+    };
+
     const pgUrl = new URL(PG_URL);
     const urlDb = decodeURIComponent(pgUrl.pathname.replace(/^\//, "")) || "defaultdb";
-    const admin = new pg.Client({ connectionString: PG_URL, ssl: { rejectUnauthorized: false } });
+    const admin = new pg.Client(pgConnectOptions());
     await admin.connect();
     console.log("Connected to PostgreSQL database:", urlDb);
 
@@ -123,7 +139,7 @@ async function main() {
     }
     await admin.end();
 
-    const pgClient = new pg.Client({ connectionString: PG_URL, ssl: { rejectUnauthorized: false } });
+    const pgClient = new pg.Client(pgConnectOptions());
     await pgClient.connect();
     await pgClient.query("CREATE EXTENSION IF NOT EXISTS pg_trgm").catch(() => {});
     console.log("Connected to PostgreSQL target database:", targetDb);
