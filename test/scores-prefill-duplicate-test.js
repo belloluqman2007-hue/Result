@@ -692,6 +692,22 @@ function makeConnection(store, push) {
       setImmediate(function () { if (cb) cb(res.err || null, res.rows || [], null); });
     },
     connect: function (cb) { setImmediate(function () { if (cb) cb(null); }); },
+    /* the pg-backed db.js exposes standalone boot connections - the pack-112
+       boot heal runs over one of those, so the fake must provide it too */
+    createStandaloneConnection: function () {
+      return {
+        connect: function (cb) { setImmediate(function () { if (cb) cb(null); }); },
+        query: function (sql, params, cb) {
+          if (typeof params === "function") { cb = params; params = []; }
+          let res;
+          try { res = run(sql, params); }
+          catch (e) { res = { err: e }; }
+          setImmediate(function () { if (cb) cb(res.err || null, res.rows || [], null); });
+        },
+        end: function (cb) { if (cb) cb(); },
+        destroy: function () {}
+      };
+    },
     getConnection: function (cb) { setImmediate(function () { cb(null, conn); }); },
     release: function () {},
     destroy: function () {},

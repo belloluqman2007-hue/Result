@@ -163,7 +163,7 @@ function makeConnection(scenario) {
       }).map(function (r) { return { status: r.status }; }) };
     }
     /* days school opened for ONE class (exact trimmed match, like MySQL) */
-    if (/COUNT\(DISTINCT att_date\)/i.test(sql) && /TRIM\(class_name\) = TRIM\(\?\)/i.test(sql)) {
+    if (/COUNT\(DISTINCT att_date\)/i.test(sql) && /TRIM\(class_name\)(?:::citext)? = TRIM\(\?\)(?:::citext)?/i.test(sql)) {
       const want = String(params[2]).trim();
       const set = new Set();
       MARKS.forEach(function (r) {
