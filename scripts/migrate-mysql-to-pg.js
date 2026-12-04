@@ -194,21 +194,31 @@ async function main() {
             }
             defs.push(def);
         }
+        /* MySQL index names are unique PER TABLE (many tables have an index
+           simply called "class_name"), but PostgreSQL constraint/index names
+           are unique across the whole schema. Append the table name to every
+           constraint/index we create, and keep names under the 60-byte limit
+           (two over-long names could truncate into a collision). */
+        const pgIndexName = (base) => {
+            const n = String(base).replace(/[^a-zA-Z0-9_]/g, "_") + "_" + tbl;
+            return n.length > 60 ? n.slice(0, 60) : n;
+        };
+        const pgColList = (cols) => String(cols).split(",")
+            .map((c) => q(c.trim())).join(", ");
         const pk = idx.find((i) => String(i.name) === "PRIMARY");
-        if (pk) defs.push("PRIMARY KEY (" + pk.cols + ")");
+        if (pk) defs.push("PRIMARY KEY (" + pgColList(pk.cols) + ")");
         const uniques = idx.filter((i) => i.name !== "PRIMARY" && Number(i.non_unique) === 0);
         for (const u of uniques) {
-            const name = String(u.name).replace(/[^a-zA-Z0-9_]/g, "_");
-            defs.push("CONSTRAINT " + name + " UNIQUE (" + u.cols + ")");
+            defs.push("CONSTRAINT " + q(pgIndexName(u.name)) + " UNIQUE (" + pgColList(u.cols) + ")");
         }
         const plainIdx = idx.filter((i) => i.name !== "PRIMARY" && Number(i.non_unique) !== 0);
 
         await pgClient.query("DROP TABLE IF EXISTS " + q(tbl) + " CASCADE");
         await pgClient.query("CREATE TABLE " + q(tbl) + " (" + defs.join(", ") + ")");
         for (const i of plainIdx) {
-            const name = String(i.name).replace(/[^a-zA-Z0-9_]/g, "_") + "_" + tbl;
+            const name = pgIndexName(i.name);
             await pgClient.query(
-                "CREATE INDEX IF NOT EXISTS " + q(name) + " ON " + q(tbl) + " (" + i.cols + ")"
+                "CREATE INDEX IF NOT EXISTS " + q(name) + " ON " + q(tbl) + " (" + pgColList(i.cols) + ")"
             ).catch(() => {});
         }
 
