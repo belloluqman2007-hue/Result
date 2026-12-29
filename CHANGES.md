@@ -1,5 +1,38 @@
 # UI Modernization — Change Log
 
+## Pack 114 - 2026-12-29
+
+Owner: "Why does production keep skipping migrations? Find out which ones are actually needed, whether the columns already exist, prepare a safe non-destructive plan with a backup, and tell me if the app is fully operational. Do not turn on ALLOW_LEGACY_SCHEMA_MIGRATIONS just to hide the warnings. Also check whether the 53300 connection exhaustion is fixed."
+
+Full report: **`MIGRATION-AUDIT-2026-12-29.md`**. Summary of what changed in the code:
+
+### What the warnings mean
+
+`migration-policy.js` refuses every `ALTER`/`INSERT`/`CREATE FUNCTION|TRIGGER` in production unless `ALLOW_LEGACY_SCHEMA_MIGRATIONS=true`. Production logs **65 refusals across 17 boot tasks**, which expand to 70 auditable objects: 51 columns, 13 `updated_at` triggers, 1 trigger function, 1 default change, 1 unique key, 3 seed statements. 34 of them are REQUIRED (an unguarded route would 500), 17 DEGRADED, 19 OPTIONAL.
+
+34 of the columns are declared by the same boot's `CREATE TABLE IF NOT EXISTS`, so they exist on any database this code created; the genuinely `ALTER`-only columns are 17 (the four `admission_enquiries.admitted_*`/`gender`/`date_of_birth`, the five `messages.*` chat columns plus `messages.message_type`, `students.portal_password`, `students.city/state/country`, `payment_submissions.evidence_data`, `school_settings.current_term`, `subjects.is_active`). The function and triggers are PostgreSQL-era code that nothing else can have created, so they are the objects most likely still missing in production.
+
+### Bugs fixed in `server.js` (all backward compatible)
+
+| Fault | Effect | Fix |
+|---|---|---|
+| The pack 28 messaging-schema task was registered **before** pack 23 creates the `messages` table | On a brand-new database the first boot failed with `42P01` and the chat columns/`messages.thread` only appeared after a restart - "chat breaks after every fresh deploy" | Task moved after pack 23 and marked `{ ignoreMissingTable: true }`; a fresh database is complete after one boot (verified) |
+| `isDuplicateSchemaError()` did not include `42723` (duplicate_function) | Once `set_updated_at()` existed, re-running the trigger task aborted before creating any trigger, so turning the flag on would never have created them | `42723` is now an idempotent notice (like `42710`); a second boot with the flag on logs `idempotent schema notice: 42723` and continues |
+| `registerBootStatements()` dropped its `options` argument | `{ ignoreMissingTable: true }` never reached `runBootStatements()`, so the option above was impossible | Options are forwarded |
+
+### Tooling added (all read-only or explicitly `--apply`)
+
+`scripts/lib/boot-capture.js` (boots the real `server.js` with a stubbed DB and records the **full** SQL of every skipped statement - the log truncates at 120 chars), `scripts/lib/migration-manifest.js` (70 objects with requirement level and code evidence; `reviewStatement()` is the single allow-list), `scripts/prod-schema-audit.js`, `scripts/verify-backup.js`, `scripts/apply-prod-migrations.js`, `scripts/emit-migration-sql.js` + `sql/prod-additive-schema-2026-12-29.sql`, `scripts/connection-budget-check.js`, `scripts/verify-deployment.js`, `test/prod-migration-tools-test.js`. npm: `audit:schema`, `backup:verify`, `migrate:prod`, `migrate:emit-sql`, `check:connections`, `verify:deployment`, `test:prod-migrations`.
+
+### Evidence (real PostgreSQL 16, restored from the verified backup)
+
+* Before migrating: boot `ready`, `/api/readiness` `{ready:true}`, deployment check **15/18** - `/admission-enquiries`, `/api/staff-chat`, `/api/messages` all 500.
+* `apply-prod-migrations.js --apply`: 32 statements, one transaction, `required 0 / degraded 0 / optional 1`, every school-table row count unchanged.
+* After migrating: **18/18**, homepage 200, login 200 + session cookie, dashboard 200 - with no application change.
+* 53300: one pool (max 5) that is never replaced, sequential boot over one leased connection (measured peak **1** backend), 400 requests / 60 concurrent -> 400x200, peak 6 backends, zero 53300, backends settle to 0 after the idle timeout. A single instance cannot exhaust the server; the residual risk is a second deployment (Render + Railway) sharing one database, which `connection-budget-check.js` now reports by `application_name`.
+
+`ALLOW_LEGACY_SCHEMA_MIGRATIONS` stays off: turning it on would also run the seed `INSERT`s and every `ALTER` on every boot of every instance, which is exactly what the policy exists to prevent.
+
 ## Pack 113 - 2026-11-15
 
 Owner: "In the exam section. From the third question. If questions is written and need to be arranged it will just be jumping from up to down down to up. Fix that now and any other possible errors there. Fast and merge now"

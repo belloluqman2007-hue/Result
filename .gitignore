@@ -6,3 +6,6 @@ images/signatures/
 uploads/
 uploads/payment-evidence/
 uploads/store/
+
+# Production database backups created by scripts/verify-backup.js
+backups/
