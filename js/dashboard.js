@@ -22,10 +22,12 @@
 
     /* ---------- small helper: tolerant JSON GET ---------- */
     function getJSON(url) {
-        return fetch(url).then(function (r) {
-            if (!r.ok) throw new Error("Request failed: " + url);
-            return r.json();
-        });
+        return window.amsFetch
+            ? window.amsFetch(url)
+            : fetch(url).then(function (r) {
+                if (!r.ok) throw new Error("Request failed: " + url);
+                return r.json();
+            });
     }
 
     /* ======================================================
@@ -53,6 +55,13 @@
             window.amsCountUp(document.getElementById("resultCount"), stats.results);
         }).catch(function (e) {
             console.log("Dashboard stats unavailable:", e);
+            ["amsClassCount", "amsStaffCount", "amsExamCount"].forEach(function (id) {
+                var el = document.getElementById(id);
+                if (el) el.textContent = "—";
+            });
+            if (window.amsShowError) {
+                window.amsShowError("School dashboard statistics could not be loaded.", loadDashboardStats);
+            }
         });
     }
 

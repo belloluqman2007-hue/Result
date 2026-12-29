@@ -63,7 +63,10 @@
 
   /* ---------- already signed in? go straight in ---------- */
   fetch("/me", { credentials: "same-origin" })
-    .then(function (r) { return r.ok ? r.json() : null; })
+    .then(function (r) {
+      if (!r.ok) return null;
+      return window.amsParseJSON ? window.amsParseJSON(r) : r.json();
+    })
     .then(function (me) {
       if (me && me.loggedIn) window.location.replace(nextDestination());
     })
@@ -96,7 +99,8 @@
       body: JSON.stringify({ username: username, password: password, remember: remember })
     })
       .then(function (response) {
-        return response.json().catch(function () { return {}; }).then(function (data) {
+        var parsing = window.amsParseJSON ? window.amsParseJSON(response) : response.json();
+        return parsing.then(function (data) {
           if (!response.ok) throw new Error(data.message || "Login failed");
           return data;
         });
@@ -107,7 +111,11 @@
         window.location.href = nextDestination();
       })
       .catch(function (error) {
-        showError(error.message || "Invalid username or password.");
+        var message = error && error.name === "TimeoutError"
+          ? "The school server is taking too long to respond. Please try again."
+          : (error && error.message) || "Invalid username or password. The server may be unavailable.";
+        showError(message);
+        if (window.amsShowError) window.amsShowError(message);
         if (submitBtn) {
           submitBtn.disabled = false;
           submitBtn.textContent = "Login";

@@ -109,8 +109,10 @@ function createRememberService(db, options) {
     const ttlMs = Number(opts.ttlMs) || TOKEN_TTL_MS;
     /* `secure` is decided per-request by the caller so local HTTP testing
        still works; the store itself never inspects the request. */
-    let tableState = "pending"; // pending | ready | failed
-    const waiters = [];
+    let tableState = "pending"; // pending | ready
+    let creatingPromise = null;
+    let retryAfter = 0;
+    let lastError = null;
     let warnOnce = false;
 
     function logWarn(message, err) {
@@ -119,62 +121,84 @@ function createRememberService(db, options) {
         console.warn("[remember] " + message + (err ? " (" + (err.code || err.message || err) + ")" : ""));
     }
 
-    let creating = false;
-    let createAttempts = 0;
+    /* Single-flight, bounded initialization.  The startup runner owns
+       retries; request-time callers get an error (and use their existing
+       logged-out fallback) instead of creating an unbounded timer chain. */
+    function ensureTable(cb, force) {
+        if (tableState === "ready") {
+            const ready = Promise.resolve();
+            if (typeof cb === "function") ready.then(() => cb(null));
+            return ready;
+        }
+        if (creatingPromise) {
+            const pending = creatingPromise;
+            if (typeof cb === "function") {
+                pending.then(() => cb(null), (err) => cb(err));
+                pending.catch(function () {});
+            }
+            return pending;
+        }
+        if (!force && Date.now() < retryAfter) {
+            const err = lastError || new Error("remember table is temporarily unavailable");
+            const rejected = Promise.reject(err);
+            if (typeof cb === "function") {
+                rejected.catch((e) => cb(e));
+                rejected.catch(function () {});
+            } else {
+                rejected.catch(function () {});
+            }
+            return rejected;
+        }
 
-    function ensureTable(cb) {
-        if (tableState === "ready") return cb && cb(null);
-        if (tableState === "failed") return cb && cb(new Error("remember table unavailable"));
-        if (cb) waiters.push(cb);
-        if (creating) return; // a creation is already in flight
-        creating = true;
-        db.query(
-            `CREATE TABLE IF NOT EXISTS auth_remember_tokens (
-                selector VARCHAR(64) NOT NULL PRIMARY KEY,
-                validator_hash CHAR(64) NOT NULL,
-                subject_kind VARCHAR(16) NOT NULL,
-                subject_id VARCHAR(64) NOT NULL,
-                username CITEXT NOT NULL DEFAULT '',
-                role CITEXT NOT NULL DEFAULT '',
-                label VARCHAR(120) NOT NULL DEFAULT '',
-                user_agent VARCHAR(255) NOT NULL DEFAULT '',
-                ip VARCHAR(64) NOT NULL DEFAULT '',
-                created_at BIGINT NOT NULL,
-                last_used_at BIGINT NOT NULL,
-                expires_at BIGINT NOT NULL); CREATE INDEX IF NOT EXISTS idx_remember_subject ON auth_remember_tokens (subject_kind, subject_id); CREATE INDEX IF NOT EXISTS idx_remember_expiry ON auth_remember_tokens (expires_at)`,
-            (err) => {
-                creating = false;
+        creatingPromise = Promise.resolve().then(() => new Promise((resolve, reject) => {
+            let finished = false;
+            function done(err) {
+                if (finished) return;
+                finished = true;
+                creatingPromise = null;
                 if (err) {
-                    /* The database is often still warming up when Render boots
-                       us, so a failed CREATE is retried with backoff instead of
-                       permanently disabling "stay signed in" for this run. */
-                    createAttempts++;
-                    tableState = createAttempts < 8 ? "pending" : "failed";
-                    logWarn("could not create auth_remember_tokens yet — retrying; users just sign in normally until it succeeds", err);
-                    if (tableState === "pending") {
-                        const delay = 60000 * Math.min(createAttempts, 5);
-                        const timer = setTimeout(() => ensureTable(), delay);
-                        if (timer.unref) timer.unref();
-                    }
+                    tableState = "pending";
+                    lastError = err;
+                    retryAfter = Date.now() + 2000;
+                    logWarn("could not create auth_remember_tokens yet; the startup retry will handle it", err);
+                    reject(err);
                 } else {
                     tableState = "ready";
+                    lastError = null;
+                    retryAfter = 0;
+                    resolve();
                 }
-                const pending = waiters.splice(0, waiters.length);
-                pending.forEach((fn) => {
-                    try {
-                        fn(err || null);
-                    } catch (e) {
-                        console.error("[remember] waiter failed:", e && e.message);
-                    }
-                });
             }
-        );
+            try {
+                const returned = db.query(
+                    `CREATE TABLE IF NOT EXISTS auth_remember_tokens (
+                        selector VARCHAR(64) NOT NULL PRIMARY KEY,
+                        validator_hash CHAR(64) NOT NULL,
+                        subject_kind VARCHAR(16) NOT NULL,
+                        subject_id VARCHAR(64) NOT NULL,
+                        username CITEXT NOT NULL DEFAULT '',
+                        role CITEXT NOT NULL DEFAULT '',
+                        label VARCHAR(120) NOT NULL DEFAULT '',
+                        user_agent VARCHAR(255) NOT NULL DEFAULT '',
+                        ip VARCHAR(64) NOT NULL DEFAULT '',
+                        created_at BIGINT NOT NULL,
+                        last_used_at BIGINT NOT NULL,
+                        expires_at BIGINT NOT NULL); CREATE INDEX IF NOT EXISTS idx_remember_subject ON auth_remember_tokens (subject_kind, subject_id); CREATE INDEX IF NOT EXISTS idx_remember_expiry ON auth_remember_tokens (expires_at)`,
+                    done
+                );
+                if (returned && typeof returned.then === "function") returned.then(() => done(null), done);
+            } catch (e) { done(e); }
+        }));
+        const pending = creatingPromise;
+        if (typeof cb === "function") {
+            pending.then(() => cb(null), (err) => cb(err));
+            pending.catch(function () {});
+        }
+        return pending;
     }
 
     function whenReady(cb) {
-        if (tableState === "ready") return cb(null);
-        if (tableState === "failed") return cb(new Error("remember table unavailable"));
-        ensureTable(cb);
+        return ensureTable(cb);
     }
 
     /* Create a fresh device token. Returns the value to put in the cookie

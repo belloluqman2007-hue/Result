@@ -26,6 +26,15 @@ const fs = require("fs");
 const session = require("express-session");
 const bcrypt = require("bcryptjs");
 const connection = require("./db");
+const { createStartupManager } = require("./startup");
+const { legacySchemaMigrationAllowed } = require("./migration-policy");
+// One sequential bootstrap owner for core schema, sessions, authentication
+// and the migrations below. HTTP liveness starts independently; readiness is
+// reported by /api/readiness after the essential phase.
+const startup = createStartupManager(connection, {
+    onCriticalSettled: function () { startHttpServer(); }
+});
+const queryAsync = startup.query;
 const { publicSchoolKnowledge } = require("./public-school-knowledge");
 /* NEW: "sign in once per device" — long-lived device tokens (see auth-remember.js). */
 const rememberAuth = require("./auth-remember");
@@ -243,15 +252,11 @@ class MySqlSessionStore extends session.Store {
            a database wobble can never sign anyone out mid-use. */
         this.mem = new Map();
         this.warnedFallback = false;
-        this.ready = new Promise((resolve) => {
-            db.query(
-                `CREATE TABLE IF NOT EXISTS app_sessions (
-                    sid VARCHAR(128) PRIMARY KEY,
-                    sess TEXT NOT NULL,
-                    expires_at BIGINT NOT NULL); CREATE INDEX IF NOT EXISTS idx_app_sessions_expires_at ON app_sessions (expires_at)`,
-                () => { this.tableReady = true; resolve(); }
-            );
-        });
+        // Initialization is started by the coordinated startup manager.
+        // Do not fire a second CREATE TABLE from the constructor: that used
+        // to race the core schema and every boot migration for connections.
+        this.ready = null;
+        this.initializationError = null;
         setInterval(() => {
             if (!this.tableReady) return;
             db.query("DELETE FROM app_sessions WHERE expires_at < ?", [Date.now()], () => {});
@@ -263,9 +268,37 @@ class MySqlSessionStore extends session.Store {
             });
         }, 1000 * 60 * 30).unref();
     }
+    initialize() {
+        if (this.tableReady) return Promise.resolve();
+        if (this.ready) return this.ready;
+        this.ready = new Promise((resolve, reject) => {
+            this.db.query(
+                `CREATE TABLE IF NOT EXISTS app_sessions (
+                    sid VARCHAR(128) PRIMARY KEY,
+                    sess TEXT NOT NULL,
+                    expires_at BIGINT NOT NULL); CREATE INDEX IF NOT EXISTS idx_app_sessions_expires_at ON app_sessions (expires_at)`,
+                (err) => {
+                    if (err) {
+                        this.tableReady = false;
+                        this.initializationError = err;
+                        this.ready = null; // the startup runner may retry with backoff
+                        reject(err);
+                        return;
+                    }
+                    this.tableReady = true;
+                    this.initializationError = null;
+                    resolve();
+                }
+            );
+        });
+        return this.ready;
+    }
     whenReady(cb) {
-        if (this.tableReady) return cb();
-        this.ready.then(cb);
+        if (this.tableReady) return cb(null);
+        if (this.ready) return this.ready.then(() => cb(null), (err) => cb(err));
+        // Before the startup task runs, use the bounded memory fallback
+        // rather than leaving an Express session request pending forever.
+        return cb(this.initializationError || new Error("Session store is not initialized yet"));
     }
     memGet(sid) {
         const entry = this.mem.get(sid);
@@ -282,23 +315,31 @@ class MySqlSessionStore extends session.Store {
         this.mem.set(sid, { sess, expires: Date.now() + (Number(maxAge) || 1000 * 60 * 60 * 24 * 30) });
     }
     get(sid, cb) {
-        this.whenReady(() => {
+        this.whenReady((readyErr) => {
+            if (readyErr) {
+                const cached = this.memGet(sid);
+                // A cached session can keep an already-open page usable, but
+                // an unknown session must produce an error, not a fake logout.
+                return cached ? cb(null, cached) : cb(readyErr);
+            }
             this.db.query("SELECT sess, expires_at FROM app_sessions WHERE sid = ?", [sid], (err, rows) => {
                 if (err) {
                     const cached = this.memGet(sid);
-                    if (cached) return cb(null, cached);
-                    return cb(null, null); // read hiccup -> treat as logged out, never crash
+                    return cached ? cb(null, cached) : cb(err);
                 }
                 if (!rows || !rows.length) return cb(null, this.memGet(sid));
                 if (rows[0].expires_at && Number(rows[0].expires_at) < Date.now()) {
-                    return this.destroy(sid, () => cb(null, null));
+                    return this.destroy(sid, (destroyErr) => cb(destroyErr || null, null));
                 }
                 try {
                     const parsed = JSON.parse(rows[0].sess);
                     const maxAge = (parsed.cookie && parsed.cookie.maxAge) || (1000 * 60 * 60 * 24 * 30);
                     this.memSet(sid, parsed, maxAge);
                     cb(null, parsed);
-                } catch (e) { cb(null, this.memGet(sid)); }
+                } catch (e) {
+                    const cached = this.memGet(sid);
+                    return cached ? cb(null, cached) : cb(e);
+                }
             });
         });
     }
@@ -307,36 +348,40 @@ class MySqlSessionStore extends session.Store {
         const expires = Date.now() + maxAge;
         const data = JSON.stringify(sess);
         this.memSet(sid, sess, maxAge);
-        this.whenReady(() => {
+        this.whenReady((readyErr) => {
+            if (readyErr) return cb && cb(readyErr);
             this.db.query(
                 "INSERT INTO app_sessions (sid, sess, expires_at) VALUES (?,?,?) ON CONFLICT (sid) DO UPDATE SET sess = EXCLUDED.sess, expires_at = EXCLUDED.expires_at",
                 [sid, data, expires],
                 (err) => {
                     if (err && !this.warnedFallback) {
                         this.warnedFallback = true;
-                        console.warn("[session] MySQL store unavailable - keeping sessions in memory this run (" + (err.code || err.message) + "). Users stay signed in; sessions reset on the next restart.");
+                        console.warn("[session] database session save failed (" + (err.code || err.message) + "); the request will receive an error instead of a false success.");
                     }
-                    cb && cb(null);      /* never fail a login because of the store */
+                    cb && cb(err || null);
                 }
             );
         });
     }
     destroy(sid, cb) {
         this.mem.delete(sid);
-        this.whenReady(() => {
-            this.db.query("DELETE FROM app_sessions WHERE sid = ?", [sid], (err) => cb && cb(err));
+        this.whenReady((readyErr) => {
+            if (readyErr) return cb && cb(readyErr);
+            this.db.query("DELETE FROM app_sessions WHERE sid = ?", [sid], (err) => cb && cb(err || null));
         });
     }
     touch(sid, sess, cb) {
         const maxAge = (sess.cookie && sess.cookie.maxAge) || (1000 * 60 * 60 * 24 * 30);
         const cached = this.memGet(sid);
         if (cached) this.memSet(sid, cached, maxAge);
-        this.whenReady(() => {
-            this.db.query("UPDATE app_sessions SET expires_at = ? WHERE sid = ?", [Date.now() + maxAge, sid], (err) => cb && cb(err));
+        this.whenReady((readyErr) => {
+            if (readyErr) return cb && cb(readyErr);
+            this.db.query("UPDATE app_sessions SET expires_at = ? WHERE sid = ?", [Date.now() + maxAge, sid], (err) => cb && cb(err || null));
         });
     }
 }
 const sessionStore = new MySqlSessionStore(connection);
+startup.register("session store", function () { return sessionStore.initialize(); }, { critical: true });
 
 // SECURITY: in production a real SESSION_SECRET must be provided. The insecure
 // dev fallback below is ONLY tolerated when NODE_ENV is not "production" - a
@@ -382,7 +427,9 @@ const rememberService = rememberAuth.createRememberService(connection, {
     ttlMs: rememberAuth.TOKEN_TTL_MS
 });
 rememberService.startCleanup();
-rememberService.ensureTable();
+startup.register("remembered-device tokens", function () {
+    return rememberService.ensureTable(null, true);
+}, { critical: true });
 
 function amsDeviceCookieOptions() {
     return {
@@ -731,6 +778,17 @@ function loginRateLimit(req, res) {
     }
     return true;
 }
+
+// If essential initialization failed, say so immediately instead of letting
+// a browser spin on a database request that cannot succeed.
+app.use(function (req, res, next) {
+    if ((req.path === "/login" || req.path === "/portal-login") && !startup.isCriticalReady()) {
+        return res.status(503).json({
+            message: "Login is temporarily unavailable because database initialization is not ready. Please try again shortly."
+        });
+    }
+    next();
+});
 
 app.post("/login", (req, res) => {
     if (!loginRateLimit(req, res)) return;
@@ -1228,7 +1286,8 @@ app.use(express.static(__dirname));
 
 // NEW (Pack 67): Zero-Configuration Auto-Schema & Default Admin Bootstrapper
 // Automatically creates all core legacy tables if they don't exist in a new MySQL database
-// (e.g. fresh Railway deployment) and seeds a default Admin account (username: admin) from ADMIN_DEFAULT_PASSWORD env var.
+// (e.g. fresh local deployment) and seeds a default Admin account (username: admin) from ADMIN_DEFAULT_PASSWORD env var.
+// Production seeding requires ALLOW_DEFAULT_ADMIN_SEED=true; existing users are never overwritten.
 function ensureCoreTablesAndDefaultAdmin() {
     const coreTables = [
         `CREATE TABLE IF NOT EXISTS users (
@@ -1462,39 +1521,35 @@ function ensureCoreTablesAndDefaultAdmin() {
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP); CREATE INDEX IF NOT EXISTS idx_appointments_student ON appointments (student_id)`
     ];
 
-    // PostgreSQL migration: the pool serves statements concurrently, so the
-    // creates and the admin-seed probe raced each other. Create the tables
-    // strictly in order, then seed once the users table surely exists.
-    let coreTableIdx = 0;
-    (function nextCoreTable() {
-        if (coreTableIdx >= coreTables.length) return seedDefaultAdmin();
-        connection.query(coreTables[coreTableIdx++], (err) => {
-            if (err) console.error("Core table creation error:", err.message || err);
-            nextCoreTable();
-        });
-    })();
+    // Return a Promise to the coordinated startup runner.  Statements are
+    // deliberately sequential: a fresh database must have `users` before
+    // the initial-account probe, and no boot task may race another one.
+    return (async function () {
+        for (const sql of coreTables) await queryAsync(sql);
 
-    function seedDefaultAdmin() {
-    connection.query("SELECT COUNT(*) AS cnt FROM users", (err, rows) => {
-        if (!err && rows && rows[0] && Number(rows[0].cnt) === 0) {
-            const adminDefaultPassword = process.env.ADMIN_DEFAULT_PASSWORD;
-            if (!adminDefaultPassword) {
-                console.warn("WARNING: ADMIN_DEFAULT_PASSWORD not set - skipping default admin seed. Set ADMIN_DEFAULT_PASSWORD to create initial admin account.");
-                return;
-            }
-            bcrypt.hash(adminDefaultPassword, 10, (herr, hash) => {
-                if (!herr && hash) {
-                    connection.query("INSERT INTO users (username, password_hash, role) VALUES ('admin', ?, 'admin') ON CONFLICT DO NOTHING", [hash], () => {
-                        console.log("Seeded default admin account (username: admin)");
-                    });
-                    connection.query("INSERT INTO users (username, password_hash, role) VALUES ('Proprietor', ?, 'admin') ON CONFLICT DO NOTHING", [hash], () => {});
-                }
-            });
+        const rows = await queryAsync("SELECT COUNT(*) AS cnt FROM users");
+        if (!rows || !rows[0] || Number(rows[0].cnt) !== 0) return;
+        // Never create a default account in an existing production database
+        // merely because a deployment restarted.  Local development retains
+        // the convenient first-run behavior; production requires an explicit
+        // opt-in as well as a password.
+        const allowSeed = process.env.ALLOW_DEFAULT_ADMIN_SEED === "true" || process.env.NODE_ENV !== "production";
+        const adminDefaultPassword = process.env.ADMIN_DEFAULT_PASSWORD;
+        if (!allowSeed || !adminDefaultPassword) {
+            console.warn("WARNING: default admin seed skipped. Production requires ALLOW_DEFAULT_ADMIN_SEED=true and ADMIN_DEFAULT_PASSWORD; existing users are never overwritten.");
+            return;
         }
-    });
-    }
+        const hash = await new Promise((resolve, reject) => {
+            bcrypt.hash(adminDefaultPassword, 10, (err, value) => err ? reject(err) : resolve(value));
+        });
+        // ON CONFLICT DO NOTHING is intentional: an existing administrator
+        // or password is never overwritten by a restart.
+        await queryAsync("INSERT INTO users (username, password_hash, role) VALUES ('admin', ?, 'admin') ON CONFLICT DO NOTHING", [hash]);
+        await queryAsync("INSERT INTO users (username, password_hash, role) VALUES ('Proprietor', ?, 'admin') ON CONFLICT DO NOTHING", [hash]);
+        console.log("Seeded default admin account (username: admin) only because users was empty.");
+    })();
 }
-ensureCoreTablesAndDefaultAdmin();
+startup.register("core school schema", ensureCoreTablesAndDefaultAdmin, { critical: true });
 
 // ONE-TIME: fix collation mismatch
 // NOTE (pack 85): the health / library / remarks tables were created without an
@@ -1870,867 +1925,302 @@ const addonTables = [
     )`
 ];
 
-// Provisions ONLY the two add-on tables. Deliberately uses its own
-// short-lived connection (never the shared one from db.js) so that:
-//   - nothing about the existing app's DB behaviour can change, and
-//   - it can self-heal after "MySQL not ready yet" cold-start races.
-// Retries a few times, then gives up gracefully: the rest of the app
-// (login, results, exams, ...) is completely unaffected either way.
-// PostgreSQL migration: boot migrations now use the pg-backed standalone
-// connection helper from db.js (same connect/query/end/destroy surface the
-// old mysql2 connection provided). Test harnesses may swap db.js for a
-// simpler fake without that helper - hand back a dead-but-safe connection
-// then, so every boot task fails gracefully through its normal retry path.
-function addonConnection() {
-    if (connection.createStandaloneConnection) return connection.createStandaloneConnection();
-    return {
-        connect: function (cb) { if (cb) cb(new Error("standalone connection unavailable")); },
-        query: function (sql, params, cb) { if (typeof params === "function") { cb = params; params = []; } if (cb) cb(new Error("standalone connection unavailable")); },
-        end: function (cb) { if (cb) cb(); },
-        destroy: function () {}
-    };
-}
-
-function addonRetryLater(attempt, err) {
-    const reason = err.code || err.message || err;
-    if (attempt >= 4) {
-        console.log("Add-on setup warning: could not auto-create add-on tables after 4 attempts. Reason:", reason);
-        console.log("  -> The app keeps working normally; only the Notice Board / Events / Calendar widgets will be unavailable.");
-        if (reason === "ER_DBACCESS_DENIED_ERROR" || reason === "ER_TABLEACCESS_DENIED_ERROR") {
-            console.log("  -> Cause: the database user has no CREATE privilege.");
-        }
-        console.log("  -> Fix: run the SQL in sql/addon_tables.sql against your database (or grant CREATE), then restart.");
-        return;
-    }
-    console.log(`Add-on setup: attempt ${attempt} failed (${reason}); retrying in 4s...`);
-    setTimeout(() => setupAddonTables(attempt + 1), 4000);
-}
-
-function setupAddonTables(attempt) {
-    const conn = addonConnection();
-    conn.connect((err) => {
-        if (err) {
-            conn.destroy();
-            return addonRetryLater(attempt, err);
-        }
-        let firstFailure = null;
-        let finished = 0;
-        addonTables.forEach((sql) => {
-            conn.query(sql, (qErr) => {
-                if (qErr && !firstFailure) firstFailure = qErr;
-                finished++;
-                if (finished === addonTables.length) {
-                    conn.end();
-                    if (firstFailure) return addonRetryLater(attempt, firstFailure);
-                    console.log("Add-on tables ready (...,school_settings, sessions, fee_types, fee_structure2, bank_accounts, payment_submissions, calendars).");
-                }
-            });
-        });
+/* --------------------------------------------------------------------------
+   Promise-based boot migrations
+   --------------------------------------------------------------------------
+   Each task leases at most one client from the shared pool. Statements run
+   sequentially and the client is released by startup.withConnection(), even
+   when a statement fails. Duplicate-column/object errors are harmless on a
+   second boot because the statements below are idempotent. No startup task
+   in this section updates or deletes school rows.
+-------------------------------------------------------------------------- */
+function bootQuery(conn, sql, params) {
+    return new Promise((resolve, reject) => {
+        let settled = false;
+        const done = (err, rows) => {
+            if (settled) return;
+            settled = true;
+            if (err) reject(err); else resolve(rows || []);
+        };
+        try {
+            const returned = conn.query(sql, params || [], done);
+            if (returned && typeof returned.then === "function") {
+                returned.then((rows) => done(null, rows), done);
+            } else if (Array.isArray(returned)) {
+                done(null, returned);
+            } else if (returned && returned.rows) {
+                done(null, returned.rows);
+            }
+        } catch (e) { done(e); }
     });
 }
 
-setupAddonTables(1);
+function logSkippedMigration(sql) {
+    console.log("[startup] skipped production schema/data migration (set ALLOW_LEGACY_SCHEMA_MIGRATIONS=true only after backup review): " + String(sql).replace(/\s+/g, " ").slice(0, 120));
+}
 
-/* ==================================================================
-   NEW (student profile fields - request #4): parent_name,
-   parent_phone, address columns on the students table.
-   ------------------------------------------------------------------
-   Why this is here: the requested "Edit Student Profile" feature
-   (parent name, parent phone, address) needs somewhere to live.
-   This is the ONLY structural change in this update, and it is:
-     - ADDITIVE: three NULL-able columns are APPENDED; no existing
-       table, column, route or query is renamed or changed.
-     - GUARDED: it first ASKS information_schema which columns exist,
-       so it runs the ALTER once only and never errors on re-boots.
-     - GRACEFUL: if the DB user has no ALTER privilege, the app keeps
-       working exactly as before; editing of the 3 new fields is
-       simply skipped (flag below stays false).
-   The result system is untouched by this.
-================================================================== */
+function schemaErrorCode(err) {
+    return String((err && (err.pgCode || err.code)) || "");
+}
+function isDuplicateSchemaError(err) {
+    const code = schemaErrorCode(err);
+    return ["ER_DUP_FIELDNAME", "ER_DUP_KEYNAME", "42701", "42P07", "42710"].includes(code) ||
+        /duplicate column|duplicate object|already exists/i.test(String(err && err.message || ""));
+}
+function isMissingTableError(err) {
+    const code = schemaErrorCode(err);
+    return code === "ER_NO_SUCH_TABLE" || code === "42P01";
+}
+
+async function runBootStatements(statements, options) {
+    const opts = options || {};
+    // Filter before leasing a client.  If production policy rejects every
+    // statement, a skipped migration must not even open a database connection.
+    const allowed = [];
+    for (const statement of statements) {
+        const sql = typeof statement === "string" ? statement : statement.sql;
+        if (!legacySchemaMigrationAllowed(sql)) {
+            logSkippedMigration(sql);
+            continue;
+        }
+        allowed.push(statement);
+    }
+    if (!allowed.length) return;
+
+    return startup.withConnection(async function (conn) {
+        for (const statement of allowed) {
+            const sql = typeof statement === "string" ? statement : statement.sql;
+            const params = typeof statement === "string" ? [] : (statement.params || []);
+            try {
+                await bootQuery(conn, sql, params);
+            } catch (err) {
+                if (isDuplicateSchemaError(err) || (opts.ignoreMissingTable && isMissingTableError(err))) {
+                    console.log("[startup] idempotent schema notice:", schemaErrorCode(err));
+                    continue;
+                }
+                throw err;
+            }
+        }
+    });
+}
+
+function registerBootStatements(name, statements, options) {
+    const opts = Object.assign({ attempts: 3 }, options || {});
+    startup.register(name, function () { return runBootStatements(statements); }, opts);
+}
+
+registerBootStatements("add-on tables", addonTables);
+
 let studentProfileColsReady = false;
-
-function ensureStudentProfileColumns(attempt) {
-    const conn = addonConnection();
-    conn.connect((err) => {
-        if (err) {
-            conn.destroy();
-            return profileColsRetry(attempt, err);
-        }
-        conn.query(
-            `SELECT COUNT(*) AS c
-             FROM information_schema.COLUMNS
-             WHERE TABLE_SCHEMA = current_schema()
-               AND TABLE_NAME = 'students'
-               AND COLUMN_NAME IN ('parent_name', 'parent_phone', 'address')`,
-            (qErr, rows) => {
-                if (qErr) {
-                    conn.end();
-                    return profileColsRetry(attempt, qErr);
-                }
-                if (rows && rows[0] && Number(rows[0].c) === 3) {
-                    conn.end();
-                    studentProfileColsReady = true;
-                    console.log("Student profile columns ready (parent_name, parent_phone, address).");
-                    return;
-                }
-                // Columns missing - add them in ONE idempotent statement.
-                conn.query(
-                    `ALTER TABLE students
-                        ADD COLUMN parent_name  VARCHAR(255) NULL,
-                        ADD COLUMN parent_phone VARCHAR(50)  NULL,
-                        ADD COLUMN address      VARCHAR(255) NULL`,
-                    (aErr) => {
-                        conn.end();
-                        if (aErr) {
-                            // Another boot raced us and added them first - treat as done.
-                            if (aErr.code === "ER_DUP_FIELDNAME") {
-                                studentProfileColsReady = true;
-                                console.log("Student profile columns ready (added by a parallel boot).");
-                                return;
-                            }
-                            return profileColsRetry(attempt, aErr);
-                        }
-                        studentProfileColsReady = true;
-                        console.log("Student profile columns added (parent_name, parent_phone, address).");
-                    }
-                );
-            }
-        );
-    });
-}
-
-function profileColsRetry(attempt, err) {
-    const reason = err.code || err.message || err;
-    if (attempt >= 3) {
-        console.log("Student profile setup warning: could not add the 3 profile columns. Reason:", reason);
-        console.log("  -> Everything keeps working; only Parent Name / Parent Phone / Address editing stays off.");
-        console.log("  -> Fix: run the SQL in sql/student_profile_columns.sql, then restart.");
-        return;
-    }
-    console.log(`Student profile setup: attempt ${attempt} failed (${reason}); retrying in 4s...`);
-    setTimeout(() => ensureStudentProfileColumns(attempt + 1), 4000);
-}
-
-ensureStudentProfileColumns(1);
-
-/* ------------------------------------------------------------------
-   NEW (feature 2 - student status): Active / Withdrawn / Graduated.
-   Same guarded information_schema pattern as the student-profile
-   columns above: adds `status` (default 'active') and `status_date`
-   to the students table once, never errors on re-boots, and the app
-   keeps working (status editing just stays off) if ALTER is denied.
------------------------------------------------------------------- */
 let studentStatusColsReady = false;
+let subjectActiveColReady = false;
 
-function ensureStudentStatusColumns(attempt) {
-    const conn = addonConnection();
-    conn.connect((err) => {
-        if (err) {
-            conn.destroy();
-            return statusColsRetry(attempt, err);
-        }
-        conn.query(
-            `SELECT COUNT(*) AS c
-             FROM information_schema.COLUMNS
-             WHERE TABLE_SCHEMA = current_schema()
-               AND TABLE_NAME = 'students'
-               AND COLUMN_NAME IN ('status', 'status_date')`,
-            (qErr, rows) => {
-                if (qErr) {
-                    conn.end();
-                    return statusColsRetry(attempt, qErr);
-                }
-                if (rows && rows[0] && Number(rows[0].c) === 2) {
-                    conn.end();
-                    studentStatusColsReady = true;
-                    console.log("Student status columns ready (status, status_date).");
-                    return;
-                }
-                conn.query(
-                    `ALTER TABLE students
-                        ADD COLUMN status VARCHAR(20) NOT NULL DEFAULT 'active',
-                        ADD COLUMN status_date DATE NULL`,
-                    (aErr) => {
-                        conn.end();
-                        if (aErr) {
-                            if (aErr.code === "ER_DUP_FIELDNAME") {
-                                studentStatusColsReady = true;
-                                return;
-                            }
-                            return statusColsRetry(attempt, aErr);
-                        }
-                        studentStatusColsReady = true;
-                        console.log("Student status columns added (status, status_date).");
-                    }
-                );
-            }
-        );
-    });
-}
+startup.register("student profile columns", async function () {
+    const allowed = legacySchemaMigrationAllowed("ALTER TABLE students");
+    await runBootStatements([
+        `ALTER TABLE students ADD COLUMN IF NOT EXISTS parent_name VARCHAR(255) NULL`,
+        `ALTER TABLE students ADD COLUMN IF NOT EXISTS parent_phone VARCHAR(50) NULL`,
+        `ALTER TABLE students ADD COLUMN IF NOT EXISTS address VARCHAR(255) NULL`
+    ]);
+    // A skipped migration is not a successful migration.  Keep the old
+    // route fallbacks active instead of writing columns that may not exist.
+    studentProfileColsReady = allowed;
+}, { attempts: 2 });
 
-function statusColsRetry(attempt, err) {
-    const reason = err.code || err.message || err;
-    if (attempt >= 3) {
-        console.log("Student status setup warning: could not add status columns. Reason:", reason);
-        console.log("  -> Everything keeps working; only Active/Withdrawn/Graduated stays off.");
-        return;
-    }
-    console.log(`Student status setup: attempt ${attempt} failed (${reason}); retrying in 4s...`);
-    setTimeout(() => ensureStudentStatusColumns(attempt + 1), 4000);
-}
+startup.register("student status columns", async function () {
+    const allowed = legacySchemaMigrationAllowed("ALTER TABLE students");
+    await runBootStatements([
+        `ALTER TABLE students ADD COLUMN IF NOT EXISTS status VARCHAR(20) NOT NULL DEFAULT 'active'`,
+        `ALTER TABLE students ADD COLUMN IF NOT EXISTS status_date DATE NULL`
+    ]);
+    studentStatusColsReady = allowed;
+}, { attempts: 2 });
 
-ensureStudentStatusColumns(1);
+registerBootStatements("pack 15 finance schema", [
+    `ALTER TABLE fee_payments ADD COLUMN IF NOT EXISTS fee_type CITEXT NOT NULL DEFAULT 'School Fee'`,
+    `ALTER TABLE school_settings ADD COLUMN IF NOT EXISTS due_day INT NOT NULL DEFAULT 10`,
+    `ALTER TABLE school_settings ADD COLUMN IF NOT EXISTS current_term VARCHAR(50) NOT NULL DEFAULT '1st Term'`,
+    // Conflict-do-nothing only fills missing defaults; it never replaces an
+    // administrator's or teacher's existing values.
+    `INSERT INTO fee_types (name) VALUES ('School Fee'), ('Developmental Fee'), ('Exam Fee') ON CONFLICT DO NOTHING`,
+    `INSERT INTO fee_structure2 (fee_type, class_name, term, session, amount)
+        SELECT 'School Fee', class_name, term, session, amount FROM fee_structure ON CONFLICT DO NOTHING`
+]);
 
-/* ==================================================================
-   NEW (pack 15 - finance v2): safe, guarded migrations +
-   one-time seeding. Same pattern as the student-profile columns:
-   check information_schema first, ALTER only when needed, never
-   error on re-boots, app keeps working if anything is denied.
-     1. fee_payments gains a fee_type column (default 'School Fee').
-     2. school_settings gains due_day + current_term columns.
-     3. fee_types seeded with School Fee / Developmental Fee / Exam Fee.
-     4. old fee_structure rows copied into fee_structure2 as School Fee
-        (INSERT IGNORE - runs every boot but only ever inserts once).
-================================================================== */
-function runPack15Migrations(attempt) {
-    const conn = addonConnection();
-    conn.connect((err) => {
-        if (err) { conn.destroy(); return pack15Retry(attempt, err); }
-        const steps = [
-            // 1) fee_type on fee_payments
-            `ALTER TABLE fee_payments
-               ADD COLUMN fee_type CITEXT NOT NULL DEFAULT 'School Fee'`,
-            // 2) due_day + current_term on school_settings
-            `ALTER TABLE school_settings
-               ADD COLUMN due_day INT NOT NULL DEFAULT 10,
-               ADD COLUMN current_term VARCHAR(50) NOT NULL DEFAULT '1st Term'`,
-            // 3) seed fee types
-            `INSERT INTO fee_types (name) VALUES ('School Fee'), ('Developmental Fee'), ('Exam Fee') ON CONFLICT DO NOTHING`,
-            // 4) copy v1 structure into v2 (idempotent)
-            `INSERT INTO fee_structure2 (fee_type, class_name, term, session, amount)
-                SELECT 'School Fee', class_name, term, session, amount FROM fee_structure ON CONFLICT DO NOTHING`
-        ];
-        let finished = 0;
-        let missingTable = false;
-        steps.forEach((sql, i) => {
-            conn.query(sql, (qErr) => {
-                // Duplicate-column race with a parallel boot is fine.
-                if (qErr && qErr.code !== "ER_DUP_FIELDNAME" && qErr.code !== "ER_DUP_ENTRY") {
-                    console.log("Pack 15 migration step " + (i + 1) + " notice:", qErr.code || qErr.message);
-                    // FIX: the add-on tables are created by a SEPARATE boot
-                    // task - if it hasn't finished yet, retry the whole
-                    // batch a few seconds later so seeding never gets lost.
-                    if (qErr.code === "ER_NO_SUCH_TABLE") missingTable = true;
-                }
-                finished++;
-                if (finished === steps.length) {
-                    conn.end();
-                    if (missingTable) return pack15Retry(attempt, { code: "ER_NO_SUCH_TABLE" });
-                    console.log("Pack 15 setup ready (fee types, structure v2, settings v2).");
-                }
-            });
-        });
-    });
-}
-function pack15Retry(attempt, err) {
-    if (attempt >= 6) {
-        console.log("Pack 15 setup warning:", err.code || err.message || err);
-        return;
-    }
-    setTimeout(() => runPack15Migrations(attempt + 1), 4000);
-}
-runPack15Migrations(1);
+registerBootStatements("pack 17 receipt schema", [
+    `ALTER TABLE fee_payments ADD COLUMN IF NOT EXISTS receipt_path VARCHAR(255) NULL`
+]);
 
-/* ------------------------------------------------------------------
-   NEW (pack 17 - owner request): receipt photo on each recorded payment.
-   Admin snaps/uploads the receipt written in school; parents see it in
-   their portal; admin can remove it. Guarded + idempotent, same pattern
-   as the pack-15 migrations above.
------------------------------------------------------------------- */
-function runPack17Migrations(attempt) {
-    const conn = addonConnection();
-    conn.connect((err) => {
-        if (err) { conn.destroy(); return pack17Retry(attempt, err); }
-        let missingTable = false;
-        conn.query(
-            `ALTER TABLE fee_payments ADD COLUMN receipt_path VARCHAR(255) NULL`,
-            (qErr) => {
-                if (qErr && qErr.code !== "ER_DUP_FIELDNAME") {
-                    console.log("Pack 17 migration notice:", qErr.code || qErr.message);
-                    if (qErr.code === "ER_NO_SUCH_TABLE") missingTable = true;
-                }
-                conn.end();
-                if (missingTable) return pack17Retry(attempt, { code: "ER_NO_SUCH_TABLE" });
-                console.log("Pack 17 setup ready (payment receipt photos).");
-            }
-        );
-    });
-}
-function pack17Retry(attempt, err) {
-    if (attempt >= 6) {
-        console.log("Pack 17 setup warning:", err.code || err.message || err);
-        return;
-    }
-    setTimeout(() => runPack17Migrations(attempt + 1), 4000);
-}
-runPack17Migrations(1);
+startup.register("pack 20 upload schema", async function () {
+    await runBootStatements([
+        `ALTER TABLE signatures ADD COLUMN IF NOT EXISTS signature_data BYTEA NULL`,
+        `ALTER TABLE class_teacher_signatures ADD COLUMN IF NOT EXISTS signature_data BYTEA NULL`,
+        `ALTER TABLE students ADD COLUMN IF NOT EXISTS photo_data BYTEA NULL`,
+        `ALTER TABLE students ADD COLUMN IF NOT EXISTS city VARCHAR(120) NULL`,
+        `ALTER TABLE students ADD COLUMN IF NOT EXISTS state VARCHAR(120) NULL`,
+        `ALTER TABLE students ADD COLUMN IF NOT EXISTS country VARCHAR(120) NULL`,
+        `ALTER TABLE payment_submissions ADD COLUMN IF NOT EXISTS evidence_data BYTEA NULL`,
+        `ALTER TABLE fee_payments ADD COLUMN IF NOT EXISTS receipt_data BYTEA NULL`
+    ]);
+    // This restores missing files from database copies; it does not rewrite
+    // database records.  Production disk restoration is also opt-in because
+    // it writes to the deployment filesystem.
+    if (legacySchemaMigrationAllowed("ALTER TABLE students")) await hydrateUploadedImages();
+}, { attempts: 2 });
 
-/* ------------------------------------------------------------------
-   FIX (pack 20 - owner: "signature disappearing after some time"):
-   keep a DATABASE COPY of every uploaded image, so a wiped disk can
-   always be rebuilt. Same guarded/idempotent pattern as packs 15/17:
-   ADD COLUMN is swallowed when it already exists (ER_DUP_FIELDNAME).
-   Then a one-time hydration pass re-materialises any files already
-   lost for rows that DO have a database copy.
------------------------------------------------------------------- */
-function runPack20Migrations(attempt) {
-    const conn = addonConnection();
-    conn.connect((err) => {
-        if (err) { conn.destroy(); return pack20Retry(attempt, err); }
-        const alters = [
-            "ALTER TABLE signatures ADD COLUMN signature_data BYTEA NULL",
-            "ALTER TABLE class_teacher_signatures ADD COLUMN signature_data BYTEA NULL",
-            "ALTER TABLE students ADD COLUMN photo_data BYTEA NULL",
-            "ALTER TABLE students ADD COLUMN city VARCHAR(120) NULL",
-            "ALTER TABLE students ADD COLUMN state VARCHAR(120) NULL",
-            "ALTER TABLE students ADD COLUMN country VARCHAR(120) NULL",
-            "ALTER TABLE payment_submissions ADD COLUMN evidence_data BYTEA NULL",
-            "ALTER TABLE fee_payments ADD COLUMN receipt_data BYTEA NULL"
-        ];
-        let missingTable = false;
-        let i = 0;
-        (function nextAlter() {
-            if (i >= alters.length) {
-                conn.end();
-                console.log("Pack 20 setup ready (database-backed uploads).");
-                return hydrateUploadedImages();
-            }
-            conn.query(alters[i++], (qErr) => {
-                if (qErr && qErr.code !== "ER_DUP_FIELDNAME") {
-                    console.log("Pack 20 migration notice:", qErr.code || qErr.message);
-                    if (qErr.code === "ER_NO_SUCH_TABLE") missingTable = true;
-                }
-                if (missingTable) { conn.destroy(); return pack20Retry(attempt, { code: "ER_NO_SUCH_TABLE" }); }
-                nextAlter();
-            });
-        })();
-    });
-}
-function pack20Retry(attempt, err) {
-    if (attempt >= 6) {
-        console.log("Pack 20 setup warning:", err.code || err.message || err);
-        return;
-    }
-    setTimeout(() => runPack20Migrations(attempt + 1), 4000);
-}
-runPack20Migrations(1);
+registerBootStatements("pack 85 health schema", [
+    `ALTER TABLE student_health ADD COLUMN IF NOT EXISTS height_cm DECIMAL(5,2) NULL`,
+    `ALTER TABLE student_health ADD COLUMN IF NOT EXISTS weight_kg DECIMAL(5,2) NULL`,
+    `ALTER TABLE student_health ADD COLUMN IF NOT EXISTS bmi DECIMAL(4,1) NULL`,
+    `ALTER TABLE student_health ADD COLUMN IF NOT EXISTS genotype VARCHAR(10) DEFAULT ''`,
+    `ALTER TABLE student_health ADD COLUMN IF NOT EXISTS doctor_name VARCHAR(160) DEFAULT ''`,
+    `ALTER TABLE student_health ADD COLUMN IF NOT EXISTS doctor_phone VARCHAR(60) DEFAULT ''`,
+    `ALTER TABLE student_health ADD COLUMN IF NOT EXISTS insurance_no VARCHAR(120) DEFAULT ''`,
+    `ALTER TABLE student_health ADD COLUMN IF NOT EXISTS current_medications TEXT`,
+    `ALTER TABLE student_health ADD COLUMN IF NOT EXISTS last_checkup DATE NULL`,
+    `ALTER TABLE student_health ADD COLUMN IF NOT EXISTS special_needs TEXT`
+]);
 
-/* ------------------------------------------------------------------
-   PACK 85 — Student Health Clinic upgrade:
-   adds many medical fields (height, weight, BMI, genotype, family
-   doctor, NHIS/insurance, current medications, last check-up, special
-   needs) to the student_health table on EXISTING databases. Fresh
-   installs already get them from the CREATE TABLE above. Uses the same
-   guarded/idempotent ADD COLUMN pattern (ER_DUP_FIELDNAME swallowed),
-   retried a few times in case the add-on tables are still being made.
------------------------------------------------------------------- */
-function runPack85Migrations(attempt) {
-    const conn = addonConnection();
-    conn.connect((err) => {
-        if (err) { conn.destroy(); return pack85Retry(attempt, err); }
-        const alters = [
-            "ALTER TABLE student_health ADD COLUMN height_cm DECIMAL(5,2) NULL",
-            "ALTER TABLE student_health ADD COLUMN weight_kg DECIMAL(5,2) NULL",
-            "ALTER TABLE student_health ADD COLUMN bmi DECIMAL(4,1) NULL",
-            "ALTER TABLE student_health ADD COLUMN genotype VARCHAR(10) DEFAULT ''",
-            "ALTER TABLE student_health ADD COLUMN doctor_name VARCHAR(160) DEFAULT ''",
-            "ALTER TABLE student_health ADD COLUMN doctor_phone VARCHAR(60) DEFAULT ''",
-            "ALTER TABLE student_health ADD COLUMN insurance_no VARCHAR(120) DEFAULT ''",
-            "ALTER TABLE student_health ADD COLUMN current_medications TEXT",
-            "ALTER TABLE student_health ADD COLUMN last_checkup DATE NULL",
-            "ALTER TABLE student_health ADD COLUMN special_needs TEXT"
-        ];
-        let missingTable = false;
-        let i = 0;
-        (function nextAlter() {
-            if (i >= alters.length) {
-                conn.end();
-                console.log("Pack 85 setup ready (health record medical fields).");
-                return;
-            }
-            conn.query(alters[i++], (qErr) => {
-                if (qErr && qErr.code !== "ER_DUP_FIELDNAME") {
-                    console.log("Pack 85 migration notice:", qErr.code || qErr.message);
-                    if (qErr.code === "ER_NO_SUCH_TABLE") missingTable = true;
-                }
-                if (missingTable) { conn.destroy(); return pack85Retry(attempt, { code: "ER_NO_SUCH_TABLE" }); }
-                nextAlter();
-            });
-        })();
-    });
-}
-function pack85Retry(attempt, err) {
-    if (attempt >= 6) {
-        console.log("Pack 85 setup warning:", err.code || err.message || err);
-        return;
-    }
-    setTimeout(() => runPack85Migrations(attempt + 1), 4000);
-}
-runPack85Migrations(1);
+registerBootStatements("pack 28 messaging schema", [
+    `ALTER TABLE messages ADD COLUMN IF NOT EXISTS thread VARCHAR(8) NOT NULL DEFAULT 'admin'`,
+    `ALTER TABLE messages ADD COLUMN IF NOT EXISTS kind VARCHAR(8) NOT NULL DEFAULT 'text'`,
+    `ALTER TABLE messages ADD COLUMN IF NOT EXISTS duration INT NULL`,
+    `ALTER TABLE messages ADD COLUMN IF NOT EXISTS voice_data BYTEA NULL`,
+    `ALTER TABLE messages ADD COLUMN IF NOT EXISTS voice_mime VARCHAR(64) NULL`
+]);
 
-/* ==================================================================
-   NEW (pack 28 - owner: "Allow voice note ... also different chat for
-   admin and teacher"): messages table grows:
-     1. thread    - 'admin' or 'teacher' so the parent portal shows TWO
-                    separate conversations (office vs class teacher).
-     2. kind      - 'text' or 'voice'.
-     3. duration  - voice-note length in seconds.
-     4. voice_data + voice_mime - the audio lives IN the database
-        (Render's disk is wiped on every deploy; DB is forever).
-   Guarded + idempotent, same pattern as packs 15/17/20/22.
-================================================================== */
-function runPack28Migrations(attempt) {
-    const conn = addonConnection();
-    conn.connect((err) => {
-        if (err) { conn.destroy(); return pack28Retry(attempt, err); }
-        const alters = [
-            "ALTER TABLE messages ADD COLUMN thread VARCHAR(8) NOT NULL DEFAULT 'admin'",
-            "ALTER TABLE messages ADD COLUMN kind VARCHAR(8) NOT NULL DEFAULT 'text'",
-            "ALTER TABLE messages ADD COLUMN duration INT NULL",
-            "ALTER TABLE messages ADD COLUMN voice_data BYTEA NULL",
-            "ALTER TABLE messages ADD COLUMN voice_mime VARCHAR(64) NULL"
-        ];
-        let missingTable = false;
-        let i = 0;
-        (function nextAlter() {
-            if (i >= alters.length) {
-                // backfill: parent mail's thread is exactly who it was sent to
-                conn.query("UPDATE messages SET thread = recipient_type WHERE sender_type = 'portal'", () => {
-                    conn.end();
-                    console.log("Pack 28 setup ready (voice notes + admin/teacher chat threads).");
-                });
-                return;
-            }
-            conn.query(alters[i++], (qErr) => {
-                if (qErr && qErr.code !== "ER_DUP_FIELDNAME") {
-                    console.log("Pack 28 migration notice:", qErr.code || qErr.message);
-                    if (qErr.code === "ER_NO_SUCH_TABLE") missingTable = true;
-                }
-                if (missingTable) { conn.destroy(); return pack28Retry(attempt, { code: "ER_NO_SUCH_TABLE" }); }
-                nextAlter();
-            });
-        })();
-    });
-}
-function pack28Retry(attempt, err) {
-    if (attempt >= 6) {
-        console.log("Pack 28 setup warning:", err.code || err.message || err);
-        return;
-    }
-    setTimeout(() => runPack28Migrations(attempt + 1), 4000);
-}
-runPack28Migrations(1);
+registerBootStatements("pack 29 AI configuration schema", [
+    `CREATE TABLE IF NOT EXISTS ai_config (
+        id SMALLINT PRIMARY KEY DEFAULT 1,
+        api_key VARCHAR(512) NULL,
+        base_url VARCHAR(255) NULL,
+        model VARCHAR(128) NULL,
+        updated_by VARCHAR(60) NULL,
+        updated_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP
+    )`
+]);
 
-/* ==================================================================
-   NEW (pack 29 - owner: "make all the ai working"): the admin can now
-   add the free AI key INSIDE the app (AI Chat page) - it is stored in
-   the `ai_config` table below and instantly wakes up EVERY AI feature
-   (staff AI chat, exam question writer, website assistant). No Render
-   dashboard, no redeploy. Guarded + idempotent like the packs above.
-================================================================== */
-function runPack29Migrations(attempt) {
-    const conn = addonConnection();
-    conn.connect((err) => {
-        if (err) { conn.destroy(); return pack29Retry(attempt, err); }
-        conn.query(
-            "CREATE TABLE IF NOT EXISTS ai_config (" +
-            "id SMALLINT PRIMARY KEY DEFAULT 1, " +
-            "api_key VARCHAR(512) NULL, " +
-            "base_url VARCHAR(255) NULL, " +
-            "model VARCHAR(128) NULL, " +
-            "updated_by VARCHAR(60) NULL, " +
-            "updated_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP)",
-            (qErr) => {
-                if (qErr) console.log("Pack 29 migration notice:", qErr.code || qErr.message);
-                conn.end();
-                if (!qErr) console.log("Pack 29 setup ready (AI key can be saved inside the app).");
-            }
-        );
-    });
-}
-function pack29Retry(attempt, err) {
-    if (attempt >= 6) { console.log("Pack 29 setup warning:", err.code || err.message || err); return; }
-    setTimeout(() => runPack29Migrations(attempt + 1), 4000);
-}
-runPack29Migrations(1);
+registerBootStatements("pack 32 push schema", [
+    `CREATE TABLE IF NOT EXISTS push_keys (
+        id SMALLINT PRIMARY KEY DEFAULT 1,
+        public_key VARCHAR(128) NOT NULL,
+        private_key VARCHAR(128) NOT NULL,
+        created_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP
+    )`,
+    `CREATE TABLE IF NOT EXISTS push_subscriptions (
+        id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+        endpoint TEXT NOT NULL,
+        user_type VARCHAR(8) NOT NULL,
+        user_ref VARCHAR(64) NOT NULL,
+        keys_p256dh VARCHAR(128) NOT NULL,
+        keys_auth VARCHAR(64) NOT NULL,
+        created_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
+        last_seen_at TIMESTAMP NULL,
+        CONSTRAINT uq_push_endpoint UNIQUE (endpoint)
+    )`
+]);
 
-/* ==================================================================
-   NEW (pack 32 - owner picked "push notifications" from the ideas
-   menu): WEB PUSH. phones ring even when the app is fully closed.
-   Two tables:
-     push_keys          - the school's VAPID identity is created BY THE
-                          APP on first boot and kept here forever (no
-                          Render env vars needed - set them if you prefer).
-     push_subscriptions - one row per phone that tapped "Enable alerts".
-================================================================== */
-function runPack32Migrations(attempt) {
-    const conn = addonConnection();
-    conn.connect((err) => {
-        if (err) { conn.destroy(); return pack32Retry(attempt, err); }
-        const creates = [
-            "CREATE TABLE IF NOT EXISTS push_keys (" +
-            "id SMALLINT PRIMARY KEY DEFAULT 1, " +
-            "public_key VARCHAR(128) NOT NULL, " +
-            "private_key VARCHAR(128) NOT NULL, " +
-            "created_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP)",
-            "CREATE TABLE IF NOT EXISTS push_subscriptions (" +
-            "id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, " +
-            "endpoint TEXT NOT NULL, " +
-            "user_type VARCHAR(8) NOT NULL, " +
-            "user_ref VARCHAR(64) NOT NULL, " +
-            "keys_p256dh VARCHAR(128) NOT NULL, " +
-            "keys_auth VARCHAR(64) NOT NULL, " +
-            "created_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP, " +
-            "last_seen_at TIMESTAMP NULL, " +
-            "CONSTRAINT uq_push_endpoint UNIQUE (endpoint))"
-        ];
-        let i = 0;
-        (function nextC() {
-            if (i >= creates.length) {
-                conn.end();
-                console.log("Pack 32 setup ready (web push).");
-                pushInit(1); // identity comes after tables exist
-                return;
-            }
-            conn.query(creates[i++], (qErr) => {
-                if (qErr) console.log("Pack 32 migration notice:", qErr.code || qErr.message);
-                nextC();
-            });
-        })();
-    });
-}
-function pack32Retry(attempt, err) {
-    if (attempt >= 6) { console.log("Pack 32 setup warning:", err.code || err.message || err); return; }
-    setTimeout(() => runPack32Migrations(attempt + 1), 4000);
-}
-runPack32Migrations(1);
+startup.register("web push identity", function () { return pushInit(1); }, { attempts: 3 });
 
-/* ------------------------------------------------------------------
-   NEW (exam space - owner: "user must be able to draft exam, not
-   everything will be showing to other users"): the `exams` table gets
-   its DRAFT / PUBLISHED state and a real `updated_at`. Guarded and
-   idempotent like the other packs - an existing database is simply
-   upgraded in place, and every older exam keeps working (it is read as
-   published only when it already had no owner filter applied).
------------------------------------------------------------------- */
-function runExamSpaceMigrations(attempt) {
-    const conn = addonConnection();
-    conn.connect((err) => {
-        if (err) { conn.destroy(); return examSpaceRetry(attempt, err); }
-        const alters = [
-            "ALTER TABLE exams ADD COLUMN status VARCHAR(16) NOT NULL DEFAULT 'draft'",
-            "ALTER TABLE exams ADD COLUMN updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP"
-        ];
-        let missingTable = false;
-        let statusColumnJustAdded = false; // only publish-in-place on the FIRST run
-        let i = 0;
-        (function nextAlter() {
-            if (i >= alters.length) {
-                return afterAlters();
-            }
-            const isStatusAlter = i === 0;
-            conn.query(alters[i++], (qErr) => {
-                if (qErr && qErr.code !== "ER_DUP_FIELDNAME") {
-                    console.log("Exam space migration notice:", qErr.code || qErr.message);
-                    if (qErr.code === "ER_NO_SUCH_TABLE") missingTable = true;
-                }
-                if (!qErr && isStatusAlter) statusColumnJustAdded = true;
-                if (missingTable) { conn.destroy(); return examSpaceRetry(attempt, { code: "ER_NO_SUCH_TABLE" }); }
-                nextAlter();
-            });
-        })();
+registerBootStatements("exam space schema", [
+    // Adding a column with a temporary default preserves visibility of old
+    // exams. The following statement changes only the default for new rows;
+    // it does not UPDATE any existing exam.
+    `ALTER TABLE exams ADD COLUMN IF NOT EXISTS status VARCHAR(16) NOT NULL DEFAULT 'published'`,
+    `ALTER TABLE exams ALTER COLUMN status SET DEFAULT 'draft'`,
+    `ALTER TABLE exams ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP`
+]);
 
-        function afterAlters() {
-            /* The brand-new column defaults every EXISTING row to 'draft'.
-               Those papers were already being used by the school, so on the
-               single run that creates the column they are marked PUBLISHED -
-               otherwise the whole exam bank would vanish from every teacher's
-               library the moment this pack is deployed. The step is skipped
-               on every later boot (the column already exists), so real drafts
-               are never published by accident. */
-            const finish = function () {
-                conn.end();
-                console.log("Exam space setup ready (drafts, publishing, per-user library).");
-            };
-            if (!statusColumnJustAdded) return finish();
-            conn.query("UPDATE exams SET status = 'published'", (uErr) => {
-                if (uErr) console.log("Exam space migration notice:", uErr.code || uErr.message);
-                finish();
-            });
-        }
-    });
-}
-function examSpaceRetry(attempt, err) {
-    if (attempt >= 6) { console.log("Exam space setup warning:", err.code || err.message || err); return; }
-    setTimeout(() => runExamSpaceMigrations(attempt + 1), 4000);
-}
-runExamSpaceMigrations(1);
+registerBootStatements("pack 22 announcement schema", [
+    `ALTER TABLE announcements ADD COLUMN IF NOT EXISTS audience VARCHAR(16) NOT NULL DEFAULT 'general'`,
+    `ALTER TABLE announcements ADD COLUMN IF NOT EXISTS kind VARCHAR(16) NOT NULL DEFAULT 'announcement'`,
+    `ALTER TABLE announcements ADD COLUMN IF NOT EXISTS event_date DATE NULL`,
+    `ALTER TABLE exams ADD COLUMN IF NOT EXISTS exam_date DATE NULL`
+]);
 
-/* ------------------------------------------------------------------
-   NEW (pack 22 - owner requests): announcement AUDIENCES
-   (teacher/student/parent/general) + announcement-or-EVENT kind +
-   exam timetable dates. Guarded + idempotent like packs 15/17/20.
------------------------------------------------------------------- */
-function runPack22Migrations(attempt) {
-    const conn = addonConnection();
-    conn.connect((err) => {
-        if (err) { conn.destroy(); return pack22Retry(attempt, err); }
-        const alters = [
-            "ALTER TABLE announcements ADD COLUMN audience VARCHAR(16) NOT NULL DEFAULT 'general'",
-            "ALTER TABLE announcements ADD COLUMN kind VARCHAR(16) NOT NULL DEFAULT 'announcement'",
-            "ALTER TABLE announcements ADD COLUMN event_date DATE NULL",
-            "ALTER TABLE exams ADD COLUMN exam_date DATE NULL"
-        ];
-        let missingTable = false;
-        let i = 0;
-        (function nextAlter() {
-            if (i >= alters.length) {
-                conn.end();
-                console.log("Pack 22 setup ready (announcement audiences, exam dates).");
-                return;
-            }
-            conn.query(alters[i++], (qErr) => {
-                if (qErr && qErr.code !== "ER_DUP_FIELDNAME") {
-                    console.log("Pack 22 migration notice:", qErr.code || qErr.message);
-                    if (qErr.code === "ER_NO_SUCH_TABLE") missingTable = true;
-                }
-                if (missingTable) { conn.destroy(); return pack22Retry(attempt, { code: "ER_NO_SUCH_TABLE" }); }
-                nextAlter();
-            });
-        })();
-    });
-}
-function pack22Retry(attempt, err) {
-    if (attempt >= 6) {
-        console.log("Pack 22 setup warning:", err.code || err.message || err);
-        return;
-    }
-    setTimeout(() => runPack22Migrations(attempt + 1), 4000);
-}
-runPack22Migrations(1);
+registerBootStatements("pack 23 messaging schema", [
+    `CREATE TABLE IF NOT EXISTS messages (
+        id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+        sender_type VARCHAR(8) NOT NULL,
+        sender_ref VARCHAR(64) NOT NULL,
+        sender_name VARCHAR(160) DEFAULT '',
+        recipient_type VARCHAR(8) NOT NULL,
+        recipient_ref VARCHAR(64) DEFAULT '',
+        recipient_class VARCHAR(120) DEFAULT '',
+        body TEXT NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        read_at TIMESTAMP NULL DEFAULT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS teacher_classes (
+        id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+        username CITEXT NOT NULL,
+        class_name CITEXT NOT NULL,
+        CONSTRAINT tc_uniq UNIQUE (username, class_name)
+    )`,
+    `ALTER TABLE students ADD COLUMN IF NOT EXISTS portal_password VARCHAR(255) NULL`
+]);
 
-/* ------------------------------------------------------------------
-   NEW (pack 23 - owner requests): messaging (parent<->teacher,
-   parent<->school), portal + staff SETTINGS, teacher->class
-   assignment, friendly receipt view. Guarded + idempotent, additive.
------------------------------------------------------------------- */
-function runPack23Migrations() {
-    const conn = addonConnection();
-    conn.connect((err) => {
-        if (err) { conn.destroy(); return setTimeout(runPack23Migrations, 4000); }
-        const steps = [
-            // Parent<->school message thread table (+ read_at drives notifications).
-            `CREATE TABLE IF NOT EXISTS messages (
-                id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
-                sender_type VARCHAR(8) NOT NULL,
-                sender_ref VARCHAR(64) NOT NULL,
-                sender_name VARCHAR(160) DEFAULT '',
-                recipient_type VARCHAR(8) NOT NULL,
-                recipient_ref VARCHAR(64) DEFAULT '',
-                recipient_class VARCHAR(120) DEFAULT '',
-                body TEXT NOT NULL,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                read_at TIMESTAMP NULL DEFAULT NULL
-            )`,
-            // Which teacher teaches which class. Empty table = every teacher
-            // sees all parent messages (safe default - nothing gets hidden).
-            `CREATE TABLE IF NOT EXISTS teacher_classes (
-                id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
-                username CITEXT NOT NULL,
-                class_name CITEXT NOT NULL,
-                CONSTRAINT tc_uniq UNIQUE (username, class_name)
-            )`,
-            // Optional portal password: when set it REPLACES the surname login.
-            "ALTER TABLE students ADD COLUMN portal_password VARCHAR(255) NULL"
-        ];
-        let i = 0;
-        (function next() {
-            if (i >= steps.length) { conn.end(); console.log("Pack 23 setup ready (messages, settings, teacher classes)."); return; }
-            conn.query(steps[i++], (qErr) => {
-                if (qErr && qErr.code !== "ER_DUP_FIELDNAME") console.log("Pack 23 migration notice:", qErr.code || qErr.message);
-                next();
-            });
-        })();
-    });
-}
-runPack23Migrations();
+registerBootStatements("pack 86 staff message schema", [
+    `ALTER TABLE messages ADD COLUMN IF NOT EXISTS message_type VARCHAR(20) NOT NULL DEFAULT 'parent'`
+]);
 
-/* ------------------------------------------------------------------
-   NEW (pack 86): staff-to-staff chat reuses the existing messages
-   table with a message_type column ('parent' default, 'staff' for
-   internal mail). Guarded + idempotent — never touches existing rows.
------------------------------------------------------------------- */
-function runPack86Migrations() {
-    const conn = addonConnection();
-    conn.connect((err) => {
-        if (err) { conn.destroy(); return setTimeout(runPack86Migrations, 4000); }
-        conn.query(
-            "ALTER TABLE messages ADD COLUMN message_type VARCHAR(20) NOT NULL DEFAULT 'parent'",
-            (qErr) => {
-                if (qErr && qErr.code !== "ER_DUP_FIELDNAME" && qErr.code !== "ER_NO_SUCH_TABLE") {
-                    console.log("Pack 86 migration notice:", qErr.code || qErr.message);
-                }
-                conn.end();
-                if (!qErr || qErr.code === "ER_DUP_FIELDNAME") {
-                    console.log("Pack 86 setup ready (staff chat message_type).");
-                }
-            }
-        );
-    });
-}
-runPack86Migrations();
+startup.register("pack 112 result audit", async function () {
+    // Read-only, bounded audit.  In particular, do not DELETE duplicate rows
+    // during a deployment: a teacher must review and authorize any merge.
+    const rows = await queryAsync(`
+        SELECT student_id, term, session, subject, first_test, second_test,
+               note_score, attendance_score, ca_score, exam_score, total, grade,
+               COUNT(*) AS copies
+        FROM results
+        GROUP BY student_id, term, session, subject, first_test, second_test,
+                 note_score, attendance_score, ca_score, exam_score, total, grade
+        HAVING COUNT(*) > 1
+        LIMIT 100`);
+    const groups = rows && rows.length ? rows.length : 0;
+    console.log(groups
+        ? "Pack 112 audit: " + groups + " possible duplicate group(s); ALL rows preserved for manual review."
+        : "Pack 112 audit complete (no duplicate result groups; no records changed).");
+}, { attempts: 2 });
 
-/* ------------------------------------------------------------------
-   NEW (pack 112 - owner: "...to avoid duplicate").
-   Heals the duplicates the old /save-result created. It only ever removes a
-   row that is an EXACT copy - same student, term, session, subject AND the
-   same five marks - of a newer row (the newest id is kept, so no score is
-   ever lost). Rows that differ in any mark are left alone: those are visible
-   in /search-result as one row (newest wins) and are merged the moment the
-   teacher re-saves that student from the scores page (see /save-result).
-   Guarded + idempotent: on a clean database it does nothing at all.
------------------------------------------------------------------- */
-function runPack112Migrations() {
-    const conn = addonConnection();
-    conn.connect((err) => {
-        if (err) { conn.destroy(); return setTimeout(runPack112Migrations, 4000); }
-        conn.query(
-            `SELECT id, student_id, term, session, subject, first_test, second_test,
-                    note_score, attendance_score, ca_score, exam_score, total, grade
-             FROM results`,
-            (qErr, rows) => {
-                if (qErr) {
-                    console.log("Pack 112 duplicate notice:", qErr.code || qErr.message);
-                    conn.end();
-                    return;
-                }
-                const groups = Object.create(null);
-                (rows || []).forEach((r) => {
-                    const key = [
-                        normalizeClassName(r.student_id), normalizeClassName(r.term),
-                        normalizeClassName(r.session), normalizeClassName(r.subject),
-                        Number(r.first_test) || 0, Number(r.second_test) || 0,
-                        Number(r.note_score) || 0, Number(r.attendance_score) || 0,
-                        Number(r.ca_score) || 0, Number(r.exam_score) || 0,
-                        Number(r.total) || 0, String(r.grade || "").trim().toUpperCase()
-                    ].join("|");
-                    if (!groups[key]) groups[key] = [];
-                    groups[key].push(r);
-                });
-                const dropIds = [];
-                Object.keys(groups).forEach((key) => {
-                    const list = groups[key].slice().sort((a, b) => Number(b.id) - Number(a.id));
-                    list.slice(1).forEach((r) => dropIds.push(r.id));   // identical copies - the newest keeps the data
-                });
-                if (!dropIds.length) {
-                    conn.end();
-                    console.log("Pack 112 setup ready (no duplicate result rows).");
-                    return;
-                }
-                conn.query("DELETE FROM results WHERE id IN (?)", [dropIds], (dErr, dRes) => {
-                    if (dErr) console.log("Pack 112 duplicate notice:", dErr.code || dErr.message);
-                    else console.log("Pack 112 merged " + ((dRes && dRes.affectedRows) || dropIds.length) +
-                        " duplicate result row(s) - every student/term/session/subject now has ONE row.");
-                    conn.end();
-                });
-            }
-        );
-    });
-}
-runPack112Migrations();
+registerBootStatements("pack 37 admission schema", [
+    `ALTER TABLE admission_enquiries ADD COLUMN IF NOT EXISTS gender VARCHAR(10) NULL`,
+    `ALTER TABLE admission_enquiries ADD COLUMN IF NOT EXISTS date_of_birth DATE NULL`,
+    `ALTER TABLE admission_enquiries ADD COLUMN IF NOT EXISTS admitted_student_id VARCHAR(64) NULL`,
+    `ALTER TABLE admission_enquiries ADD COLUMN IF NOT EXISTS admitted_at TIMESTAMP NULL DEFAULT NULL`
+    // Do not narrow/retype an existing status column during deployment.
+]);
 
-/* ------------------------------------------------------------------
-   NEW (pack 37 - admission pipeline): enquiries can now carry gender /
-   date of birth (collected at the one-tap ADMIT step), record WHICH
-   student id the child became, and a 'declined' status. All guarded +
-   idempotent + additive - existing enquiries keep working exactly as
-   they did on pack 13.
------------------------------------------------------------------- */
-function runPack37Migrations() {
-    const conn = addonConnection();
-    conn.connect((err) => {
-        if (err) { conn.destroy(); return setTimeout(runPack37Migrations, 4000); }
-        const steps = [
-            "ALTER TABLE admission_enquiries ADD COLUMN gender VARCHAR(10) NULL",
-            "ALTER TABLE admission_enquiries ADD COLUMN date_of_birth DATE NULL",
-            "ALTER TABLE admission_enquiries ADD COLUMN admitted_student_id VARCHAR(64) NULL",
-            "ALTER TABLE admission_enquiries ADD COLUMN admitted_at TIMESTAMP NULL DEFAULT NULL",
-            "ALTER TABLE admission_enquiries ALTER COLUMN status TYPE VARCHAR(32)"
-        ];
-        let i = 0;
-        (function next() {
-            if (i >= steps.length) { conn.end(); console.log("Pack 37 setup ready (admission pipeline)."); return; }
-            conn.query(steps[i++], (qErr) => {
-                if (qErr && qErr.code !== "ER_DUP_FIELDNAME") console.log("Pack 37 migration notice:", qErr.code || qErr.message);
-                next();
-            });
-        })();
-    });
-}
-runPack37Migrations();
-
-/* ------------------------------------------------------------------
-   NEW (pack 25 - owner: "Add exam and class timetable for admin and
-   teachers, and it will display for students after been published").
-   Two tables + publish gate: staff build freely, students/parents only
-   ever see what admin has PUBLISHED. Guarded + idempotent.
------------------------------------------------------------------- */
-function runPack25Migrations() {
-    const conn = addonConnection();
-    conn.connect((err) => {
-        if (err) { conn.destroy(); return setTimeout(runPack25Migrations, 4000); }
-        const steps = [
-            `CREATE TABLE IF NOT EXISTS exam_timetable (
-                id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
-                class_name CITEXT NOT NULL,
-                subject CITEXT NOT NULL,
-                exam_date DATE NULL,
-                start_time VARCHAR(10) DEFAULT '',
-                end_time VARCHAR(10) DEFAULT '',
-                published SMALLINT NOT NULL DEFAULT 0,
-                created_by VARCHAR(64) DEFAULT '',
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )`,
-            `CREATE TABLE IF NOT EXISTS class_timetable (
-                id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
-                class_name CITEXT NOT NULL,
-                day_of_week VARCHAR(12) NOT NULL,
-                period_no INT NOT NULL DEFAULT 1,
-                start_time VARCHAR(10) DEFAULT '',
-                end_time VARCHAR(10) DEFAULT '',
-                subject CITEXT NOT NULL,
-                published SMALLINT NOT NULL DEFAULT 0,
-                created_by VARCHAR(64) DEFAULT '',
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )`,
-            `CREATE TABLE IF NOT EXISTS arabic_timetable_settings (
-                id SMALLINT PRIMARY KEY,
-                timetable_json TEXT NOT NULL,
-                updated_by VARCHAR(64) DEFAULT '',
-                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )`
-        ];
-        let i = 0;
-        (function next() {
-            if (i >= steps.length) { conn.end(); console.log("Pack 25 setup ready (timetables)."); return; }
-            conn.query(steps[i++], (qErr) => {
-                if (qErr) console.log("Pack 25 migration notice:", qErr.code || qErr.message);
-                next();
-            });
-        })();
-    });
-}
-runPack25Migrations();
+registerBootStatements("pack 25 timetable schema", [
+    `CREATE TABLE IF NOT EXISTS exam_timetable (
+        id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+        class_name CITEXT NOT NULL,
+        subject CITEXT NOT NULL,
+        exam_date DATE NULL,
+        start_time VARCHAR(10) DEFAULT '',
+        end_time VARCHAR(10) DEFAULT '',
+        published SMALLINT NOT NULL DEFAULT 0,
+        created_by VARCHAR(64) DEFAULT '',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )`,
+    `CREATE TABLE IF NOT EXISTS class_timetable (
+        id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+        class_name CITEXT NOT NULL,
+        day_of_week VARCHAR(12) NOT NULL,
+        period_no INT NOT NULL DEFAULT 1,
+        start_time VARCHAR(10) DEFAULT '',
+        end_time VARCHAR(10) DEFAULT '',
+        subject CITEXT NOT NULL,
+        published SMALLINT NOT NULL DEFAULT 0,
+        created_by VARCHAR(64) DEFAULT '',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )`,
+    `CREATE TABLE IF NOT EXISTS arabic_timetable_settings (
+        id SMALLINT PRIMARY KEY,
+        timetable_json TEXT NOT NULL,
+        updated_by VARCHAR(64) DEFAULT '',
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )`
+]);
 
 /* Shared Arabic timetable. One school-wide document is deliberately used:
    a save by any authenticated teacher is immediately available to every
@@ -2858,9 +2348,9 @@ app.put("/api/arabic-timetable", requireLogin, writeRateLimit, (req, res) => {
     });
 });
 
-// Rebuild every missing upload file that HAS a database copy (runs once
-// at boot; the request-time middleware covers anything saved later).
-function hydrateUploadedImages() {
+// Rebuild missing upload files from their database copies.  This is a
+// Promise-based boot task: no callback chain is left running after startup.
+async function hydrateUploadedImages() {
     const jobs = [
         ["signatures", "signature_path", "signature_data"],
         ["class_teacher_signatures", "signature_path", "signature_data"],
@@ -2868,104 +2358,46 @@ function hydrateUploadedImages() {
         ["payment_submissions", "evidence_path", "evidence_data"],
         ["fee_payments", "receipt_path", "receipt_data"]
     ];
-    const conn = addonConnection();
-    conn.connect((err) => {
-        if (err) { conn.destroy(); return; }
-        let done = 0, restored = 0;
-        jobs.forEach(([table, pathCol, dataCol]) => {
-            conn.query("SELECT ?? AS p, ?? AS d FROM ?? WHERE ?? IS NOT NULL", [pathCol, dataCol, table, dataCol], (qErr, rows) => {
-                if (!qErr && rows) {
-                    rows.forEach((r) => {
-                        if (!r.p || !r.d) return;
-                        const abs = path.join(__dirname, r.p);
-                        if (fs.existsSync(abs)) return;
-                        try {
-                            fs.mkdirSync(path.dirname(abs), { recursive: true });
-                            fs.writeFileSync(abs, r.d);
-                            restored++;
-                        } catch (e) { /* disk read-only? middleware will retry */ }
-                    });
+    let restored = 0;
+    await startup.withConnection(async function (conn) {
+        for (const job of jobs) {
+            const table = job[0], pathCol = job[1], dataCol = job[2];
+            const rows = await bootQuery(
+                conn,
+                "SELECT ?? AS p, ?? AS d FROM ?? WHERE ?? IS NOT NULL",
+                [pathCol, dataCol, table, dataCol]
+            );
+            for (const row of rows || []) {
+                if (!row.p || !row.d) continue;
+                const abs = path.resolve(__dirname, String(row.p));
+                if (fs.existsSync(abs)) continue;
+                try {
+                    fs.mkdirSync(path.dirname(abs), { recursive: true });
+                    fs.writeFileSync(abs, row.d);
+                    restored++;
+                } catch (e) {
+                    // A read-only Render disk is not a database failure.  The
+                    // request-time middleware can retry when storage is writable.
+                    console.log("[startup] could not restore upload file:", e.message);
                 }
-                if (++done === jobs.length) {
-                    if (restored) console.log(`Pack 20: rebuilt ${restored} uploaded image(s) from the database.`);
-                    conn.end();
-                }
-            });
-        });
-    });
-}
-
-/* ==================================================================
-   NEW (subject enable/disable - request #3): is_active column on the
-   subjects table. Same guarded/idempotent pattern as above: check
-   information_schema first, add once, fall back gracefully. When the
-   column is missing the app behaves exactly as before (all subjects
-   visible everywhere).
-================================================================== */
-let subjectActiveColReady = false;
-
-function ensureSubjectActiveColumn(attempt) {
-    const conn = addonConnection();
-    conn.connect((err) => {
-        if (err) {
-            conn.destroy();
-            return subjectActiveRetry(attempt, err);
-        }
-        conn.query(
-            `SELECT COUNT(*) AS c
-             FROM information_schema.COLUMNS
-             WHERE TABLE_SCHEMA = current_schema()
-               AND TABLE_NAME = 'subjects'
-               AND COLUMN_NAME = 'is_active'`,
-            (qErr, rows) => {
-                if (qErr) {
-                    conn.end();
-                    return subjectActiveRetry(attempt, qErr);
-                }
-                if (rows && rows[0] && Number(rows[0].c) === 1) {
-                    conn.end();
-                    subjectActiveColReady = true;
-                    console.log("Subject is_active column ready.");
-                    return;
-                }
-                conn.query(
-                    `ALTER TABLE subjects ADD COLUMN is_active SMALLINT NOT NULL DEFAULT 1`,
-                    (aErr) => {
-                        conn.end();
-                        if (aErr) {
-                            if (aErr.code === "ER_DUP_FIELDNAME") {
-                                subjectActiveColReady = true;
-                                console.log("Subject is_active column ready (added by a parallel boot).");
-                                return;
-                            }
-                            return subjectActiveRetry(attempt, aErr);
-                        }
-                        subjectActiveColReady = true;
-                        console.log("Subject is_active column added.");
-                    }
-                );
             }
-        );
+        }
     });
+    if (restored) console.log("Pack 20: rebuilt " + restored + " uploaded file(s) from the database.");
 }
 
-function subjectActiveRetry(attempt, err) {
-    const reason = err.code || err.message || err;
-    if (attempt >= 3) {
-        console.log("Subject setup warning: could not add the is_active column. Reason:", reason);
-        console.log("  -> Everything keeps working; the Enable/Disable switch just stays off.");
-        return;
-    }
-    console.log(`Subject setup: attempt ${attempt} failed (${reason}); retrying in 4s...`);
-    setTimeout(() => ensureSubjectActiveColumn(attempt + 1), 4000);
-}
-
-ensureSubjectActiveColumn(1);
+startup.register("subject active column", async function () {
+    const allowed = legacySchemaMigrationAllowed("ALTER TABLE subjects");
+    await runBootStatements([
+        `ALTER TABLE subjects ADD COLUMN IF NOT EXISTS is_active SMALLINT NOT NULL DEFAULT 1`
+    ]);
+    subjectActiveColReady = allowed;
+}, { attempts: 2 });
 
 // Friendly fallback for add-on endpoints when the add-on tables do not
 // exist yet (setup above failed and sql/addon_tables.sql was not run).
 function addonTableMissing(res, err, verb) {
-    if (err && err.code === "ER_NO_SUCH_TABLE") {
+    if (isMissingTableError(err)) {
         return res.status(503).json({
             message: `Could not ${verb}: notice board / events storage is not initialised yet. Run the SQL in sql/addon_tables.sql and restart.`
         });
@@ -5997,20 +5429,29 @@ function pushUseKeys(pub, priv, from) {
 function pushInit(attempt) {
     const ep = String(process.env.VAPID_PUBLIC_KEY || "").trim();
     const es = String(process.env.VAPID_PRIVATE_KEY || "").trim();
-    if (ep && es) return pushUseKeys(ep, es, "environment");
-    connection.query("SELECT * FROM push_keys WHERE id = 1", (err, rows) => {
-        if (err) {
-            if (attempt < 6) return setTimeout(() => pushInit(attempt + 1), 4000); // table still migrating
-            return console.log("Web push key warning:", err.code || err.message);
+    if (ep && es) {
+        pushUseKeys(ep, es, "environment");
+        return Promise.resolve();
+    }
+    // The startup runner supplies bounded retries.  Do not create a second
+    // timer chain here, and never overwrite an already saved VAPID identity.
+    return queryAsync("SELECT * FROM push_keys WHERE id = 1", []).then((rows) => {
+        if (rows && rows.length) {
+            pushUseKeys(rows[0].public_key, rows[0].private_key, "saved keys");
+            return;
         }
-        if (rows && rows.length) return pushUseKeys(rows[0].public_key, rows[0].private_key, "saved keys");
-        try {
-            const k = webpush.generateVAPIDKeys(); // first ever boot - create + keep our own identity
-            connection.query("INSERT INTO push_keys (id, public_key, private_key) VALUES (1, ?, ?)", [k.publicKey, k.privateKey], (iErr) => {
-                if (iErr) console.log("Web push key save warning:", iErr.code || iErr.message);
-            });
-            pushUseKeys(k.publicKey, k.privateKey, "new keys generated");
-        } catch (e) { console.log("Web push key warning:", e && e.message); }
+        const insertSql = "INSERT INTO push_keys (id, public_key, private_key) VALUES (1, ?, ?) ON CONFLICT (id) DO NOTHING";
+        if (!legacySchemaMigrationAllowed(insertSql)) {
+            logSkippedMigration(insertSql);
+            console.log("[startup] web push identity was not created; set VAPID keys or opt in to legacy migrations.");
+            return;
+        }
+        const k = webpush.generateVAPIDKeys();
+        return queryAsync(insertSql, [k.publicKey, k.privateKey])
+            .then(() => queryAsync("SELECT * FROM push_keys WHERE id = 1", [])).then((saved) => {
+            const row = saved && saved[0];
+            pushUseKeys(row ? row.public_key : k.publicKey, row ? row.private_key : k.privateKey, row ? "saved keys" : "new keys generated");
+        });
     });
 }
 
@@ -8876,166 +8317,86 @@ app.get("/report-attendance/:studentId", publishResultGate, (req, res) => {
     });
 });
 
-/* NEW (pack 108): BOOT REPAIR for the attendance table. Purely additive and
-   guarded the same way as the other pack migrations (its own short-lived
-   connection, information_schema consulted first, retried a few times while
-   the database is warming up, silent if the user has no ALTER/CREATE right):
-     - creates `attendance` when it is missing entirely;
-     - appends only the columns a legacy copy does not have (class_name and
-       marked_by are the two that break the register on older databases);
-     - adds the (student_id, att_date) unique key when the table holds no
-       duplicate day rows, because the register's upsert depends on it.
-   No row is renamed or deleted and no mark is rewritten — existing data is
-   untouched. (ensureAttendanceCollation() below is the one exception: it may
-   re-state the table's comparison rules, never its values.) */
-function ensureAttendanceSchema(attempt) {
-    const conn = addonConnection();
-    conn.connect((err) => {
-        if (err) { conn.destroy(); return attBootRetry(attempt, err); }
-        conn.query(
-            `SELECT COLUMN_NAME AS c FROM information_schema.COLUMNS
-              WHERE TABLE_SCHEMA = current_schema() AND TABLE_NAME = 'attendance'`,
-            (qErr, rows) => {
-                if (qErr) { conn.end(); return attBootRetry(attempt, qErr); }
-                const have = new Set((rows || []).map(function (r) { return String(r.c).toLowerCase(); }));
-                if (!have.size) {
-                    conn.query(
-                        `CREATE TABLE IF NOT EXISTS attendance (
-                            id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
-                            student_id CITEXT NOT NULL,
-                            class_name CITEXT NOT NULL DEFAULT '',
-                            att_date DATE NOT NULL,
-                            status VARCHAR(32) NOT NULL DEFAULT 'present',
-                            marked_by VARCHAR(100),
-                            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                            CONSTRAINT uniq_student_day UNIQUE (student_id, att_date)); CREATE INDEX IF NOT EXISTS idx_attendance_att_date ON attendance (att_date)`,
-                        (cErr) => {
-                            conn.end();
-                            if (cErr) {
-                                console.log("[attendance] boot repair could not create the table:", cErr.code || cErr.message);
-                                return attBootRetry(attempt, cErr);
-                            }
-                            attSchemaCache = null;
-                            console.log("Attendance setup ready (attendance table created with the one-row-per-pupil-per-day key).");
-                        }
-                    );
-                    return;
-                }
-                const adds = [];
-                if (!have.has("student_id")) adds.push("ADD COLUMN student_id CITEXT NOT NULL DEFAULT ''");
-                if (!have.has("class_name")) adds.push("ADD COLUMN class_name CITEXT NOT NULL DEFAULT ''");
-                if (!have.has("att_date")) adds.push("ADD COLUMN att_date DATE NULL");
-                if (!have.has("status")) adds.push("ADD COLUMN status VARCHAR(32) NOT NULL DEFAULT 'present'");
-                if (!have.has("marked_by")) adds.push("ADD COLUMN marked_by VARCHAR(100) NULL");
-                if (adds.length) {
-                    conn.query("ALTER TABLE attendance " + adds.join(", "), (aErr) => {
-                        if (aErr && aErr.code !== "ER_DUP_FIELDNAME") {
-                            console.log("[attendance] boot repair skipped (columns):", aErr.code || aErr.message);
-                        } else {
-                            attSchemaCache = null;
-                            console.log("Attendance setup ready (added " + adds.length + " missing column(s) to the attendance table).");
-                        }
-                        conn.end();
-                        ensureAttendanceDayKey();
-                    });
-                } else {
-                    conn.end();
-                    ensureAttendanceDayKey();
-                }
-            }
-        );
+/* Attendance boot repair is additive and Promise-based.  If an old table
+   contains duplicate pupil/day rows, we deliberately do not add a unique
+   constraint and do not delete any row. */
+async function ensureAttendanceDayKey(conn) {
+    const indexes = await bootQuery(conn, `
+        SELECT ic.relname AS i, STRING_AGG(a.attname, ',' ORDER BY a.attnum) AS cols,
+               CASE WHEN ix.indisunique THEN 0 ELSE 1 END AS nu
+        FROM pg_index ix
+        JOIN pg_class t ON t.oid = ix.indrelid
+        JOIN pg_class ic ON ic.oid = ix.indexrelid
+        JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(ix.indkey)
+        WHERE t.relname = 'attendance'
+          AND t.relnamespace = current_schema()::regnamespace
+        GROUP BY ic.relname, ix.indisunique`);
+    const already = (indexes || []).some(function (x) {
+        return Number(x.nu) === 0 && String(x.cols || "").toLowerCase().replace(/\s+/g, "") === "student_id,att_date";
     });
-}
+    if (already) return;
 
-/* NEW (pack 109): heal the collation drift itself, where that is allowed.
-   `attendance` is created without a pinned collation on databases that
-   predate the pack-108 CREATE, so on MySQL 8 its string columns inherit
-   utf8mb4_0900_ai_ci while `students` is utf8mb4_unicode_ci. Every attendance
-   route now reads one table at a time and works regardless, but converting the
-   table also protects the rest of the app (exports, admin queries, anything
-   that still joins attendance to students). Guarded exactly like the other
-   boot migrations: information_schema is asked first, the ALTER runs only
-   when the collation really differs, and a refusal (no ALTER right, locked
-   table, MariaDB without utf8mb4_0900_ai_ci) is logged and skipped - the
-   routes do not depend on it. No row values change; only the comparison rules
-   for student_id / class_name are agreed with `students`. */
-// PostgreSQL migration: collations are per-database in PostgreSQL, so the
-// MySQL collation-drift repair below is never needed. The function is kept
-// (and still called from boot) as a no-op so the boot sequence is unchanged.
-function ensureAttendanceCollation() {
-    return;
-}
-
-/* The (student_id, att_date) unique key needs its own guarded pass, because
-   it is only safe once we know the table holds no duplicate day rows. */
-function ensureAttendanceDayKey() {
-    const conn = addonConnection();
-    conn.connect((err) => {
-        if (err) { conn.destroy(); return; }
-        conn.query(
-            // PostgreSQL migration: pg_index/pg_class/pg_attribute instead of
-            // MySQL's information_schema.STATISTICS (same i/cols/nu shape).
-            `SELECT ic.relname AS i, STRING_AGG(a.attname, ',' ORDER BY a.attnum) AS cols,
-                    CASE WHEN ix.indisunique THEN 0 ELSE 1 END AS nu
-               FROM pg_index ix
-               JOIN pg_class t  ON t.oid = ix.indrelid
-               JOIN pg_class ic ON ic.oid = ix.indexrelid
-               JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(ix.indkey)
-              WHERE t.relname = 'attendance'
-                AND t.relnamespace = current_schema()::regnamespace
-              GROUP BY ic.relname, ix.indisunique`,
-            (iErr, rows) => {
-                if (iErr) {
-                    conn.end();
-                    return console.log("[attendance] boot repair skipped (index check):", iErr.code || iErr.message);
-                }
-                const already = (rows || []).some(function (x) {
-                    return Number(x.nu) === 0 && String(x.cols || "").toLowerCase().replace(/\s+/g, "") === "student_id,att_date";
-                });
-                if (already) return conn.end();
-                conn.query(
-                    "SELECT student_id, att_date FROM attendance GROUP BY student_id, att_date HAVING COUNT(*) > 1 LIMIT 1",
-                    (dErr, dRows) => {
-                        if (dErr) {
-                            conn.end();
-                            return console.log("[attendance] boot repair skipped (duplicate check):", dErr.code || dErr.message);
-                        }
-                        if ((dRows || []).length) {
-                            conn.end();
-                            console.log("[attendance] the table already holds duplicate day rows - the register upserts by (student_id, date) anyway, so nothing was deleted. Add the unique key once the duplicates are merged if you want it enforced at the table level.");
-                            return;
-                        }
-                        conn.query(
-                            "ALTER TABLE attendance ADD CONSTRAINT uniq_student_day UNIQUE (student_id, att_date)",
-                            (aErr) => {
-                                conn.end();
-                                if (aErr && aErr.code !== "ER_DUP_KEYNAME") {
-                                    return console.log("[attendance] boot repair skipped (unique key):", aErr.code || aErr.message);
-                                }
-                                attSchemaCache = null;
-                                console.log("Attendance setup ready (one row per pupil per day enforced).");
-                            }
-                        );
-                    }
-                );
-            }
-        );
-    });
-}
-
-function attBootRetry(attempt, err) {
-    const reason = err && (err.code || err.message) || err;
-    if (attempt >= 4) {
-        console.log("[attendance] boot repair gave up after 4 attempts:", reason);
-        console.log("  -> The register keeps working anyway: every attendance query now adapts to the table it finds.");
+    const duplicates = await bootQuery(
+        conn,
+        "SELECT student_id, att_date FROM attendance GROUP BY student_id, att_date HAVING COUNT(*) > 1 LIMIT 1"
+    );
+    if (duplicates && duplicates.length) {
+        console.log("[attendance] duplicate pupil/day rows preserved; unique key not added.");
         return;
     }
-    console.log(`[attendance] boot repair: attempt ${attempt} failed (${reason}); retrying in 4s...`);
-    setTimeout(() => ensureAttendanceSchema(attempt + 1), 4000);
+    try {
+        await bootQuery(conn, "ALTER TABLE attendance ADD CONSTRAINT uniq_student_day UNIQUE (student_id, att_date)");
+        attSchemaCache = null;
+        console.log("Attendance setup ready (one row per pupil per day enforced).");
+    } catch (err) {
+        if (!isDuplicateSchemaError(err)) throw err;
+    }
 }
 
-ensureAttendanceSchema(1);
-ensureAttendanceCollation();
+async function ensureAttendanceSchema() {
+    await startup.withConnection(async function (conn) {
+        const rows = await bootQuery(conn, `
+            SELECT COLUMN_NAME AS c FROM information_schema.COLUMNS
+            WHERE TABLE_SCHEMA = current_schema() AND TABLE_NAME = 'attendance'`);
+        const have = new Set((rows || []).map(function (r) { return String(r.c).toLowerCase(); }));
+        if (!have.size) {
+            await bootQuery(conn, `CREATE TABLE IF NOT EXISTS attendance (
+                id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+                student_id CITEXT NOT NULL,
+                class_name CITEXT NOT NULL DEFAULT '',
+                att_date DATE NOT NULL,
+                status VARCHAR(32) NOT NULL DEFAULT 'present',
+                marked_by VARCHAR(100),
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                CONSTRAINT uniq_student_day UNIQUE (student_id, att_date)
+            )`);
+            await bootQuery(conn, "CREATE INDEX IF NOT EXISTS idx_attendance_att_date ON attendance (att_date)");
+        } else {
+            const additions = [
+                ["student_id", "CITEXT NOT NULL DEFAULT ''"],
+                ["class_name", "CITEXT NOT NULL DEFAULT ''"],
+                ["att_date", "DATE NULL"],
+                ["status", "VARCHAR(32) NOT NULL DEFAULT 'present'"],
+                ["marked_by", "VARCHAR(100) NULL"]
+            ];
+            for (const addition of additions) {
+                if (have.has(addition[0])) continue;
+                await bootQuery(conn, "ALTER TABLE attendance ADD COLUMN IF NOT EXISTS " + addition[0] + " " + addition[1]);
+            }
+        }
+        await ensureAttendanceDayKey(conn);
+    });
+    attSchemaCache = null;
+    console.log("Attendance setup ready; existing attendance marks were not changed.");
+}
+
+startup.register("attendance schema", function () {
+    if (!legacySchemaMigrationAllowed("ALTER TABLE attendance")) {
+        logSkippedMigration("ALTER TABLE attendance");
+        return Promise.resolve();
+    }
+    return ensureAttendanceSchema();
+}, { attempts: 3 });
 
 /* ---------- Staff attendance + weekly evaluations ------------------- */
 app.get("/staff-list", requireLogin, requireAdmin, (req, res) => {
@@ -11133,21 +10494,20 @@ app.post("/api/restore-backup", requireLogin, requireAdmin, writeRateLimit, uplo
       students per class by average total in the LATEST term+session on
       record. Nothing is written; only name/avg/photo are exposed.
 ========================================================================== */
-connection.query(
-    `CREATE TABLE IF NOT EXISTS tahfeedh (
-        student_id CITEXT NOT NULL PRIMARY KEY,
-        juz SMALLINT NOT NULL DEFAULT 0,
-        note VARCHAR(200) NULL,
-        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-        updated_by VARCHAR(64) NULL
-    )`,
-    (e) => { if (e) console.log("Pack 40 tahfeedh table notice:", e.code || e.message); else console.log("Pack 40 setup ready (tahfeedh)."); }
-);
-// FIX (pack 40): a tahfeedh table may already exist WITHOUT updated_by -
-// add it in that case (guarded; never alters anything else).
-connection.query("ALTER TABLE tahfeedh ADD COLUMN updated_by VARCHAR(64) NULL", (e2) => {
-    if (e2 && e2.code !== "ER_DUP_FIELDNAME") console.log("Pack 40 tahfeedh upgrade notice:", e2.code || e2.message);
-});
+startup.register("tahfeedh schema", function () {
+    return runBootStatements([
+        `CREATE TABLE IF NOT EXISTS tahfeedh (
+            student_id CITEXT NOT NULL PRIMARY KEY,
+            juz SMALLINT NOT NULL DEFAULT 0,
+            note VARCHAR(200) NULL,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_by VARCHAR(64) NULL
+        )`,
+        // This additive statement is skipped on production unless the
+        // explicit legacy-migration opt-in has been granted.
+        `ALTER TABLE tahfeedh ADD COLUMN IF NOT EXISTS updated_by VARCHAR(64) NULL`
+    ]);
+}, { attempts: 3 });
 
 app.get("/tahfeedh", requireLogin, (req, res) => {
     const className = (req.query.class_name || "").trim();
@@ -12949,50 +12309,123 @@ setInterval(function () {
     });
 }, 240000);
 
+// Final error boundary for session/database failures.  Never turn a failed
+// backend operation into a successful JSON response.
+app.use((err, req, res, next) => {
+    if (res.headersSent) return next(err);
+    const code = String((err && (err.pgCode || err.code)) || "");
+    const databaseFailure = /^(ER_|42|23|53|08|ECONN|ETIMEDOUT|EPIPE)/.test(code) ||
+        (typeof connection.isDisconnectError === "function" && connection.isDisconnectError(err));
+    if (databaseFailure) {
+        return res.status(503).json({ message: "The school database is temporarily unavailable. Please try again." });
+    }
+    console.error("[http] request failed:", code || (err && err.message) || err);
+    return res.status(500).json({ message: "The request could not be completed. Please try again." });
+});
+
 const PORT = process.env.PORT || 3000;
 
 // NEW (Pack 64): Render 502 Bad Gateway compliance - bind explicitly to 0.0.0.0
 // and increase keepAliveTimeout/headersTimeout to 120s as advised in Render docs.
-const server = app.listen(PORT, "0.0.0.0", () => {
-    console.log(`Server running on port ${PORT} bound to 0.0.0.0`);
+let server = null;
+let shutdownHooksInstalled = false;
+
+function startHttpServer() {
+    if (server) return server;
+    server = app.listen(PORT, "0.0.0.0", () => {
+        const status = startup.getStatus();
+        console.log(`Server running on port ${PORT} bound to 0.0.0.0 (${status.criticalReady ? "database initialization ready" : "degraded mode"})`);
+    });
+    server.keepAliveTimeout = 120000; // Render recommendation
+    server.headersTimeout = 120000;
+    server.on("error", (err) => {
+        console.error("[http] listener failed:", err && (err.code || err.message) || err);
+        // Do not let the global uncaughtException handler hide a bind failure
+        // and leave Render with a process that never serves requests.
+        process.exit(1);
+    });
+
+    if (!shutdownHooksInstalled) {
+        shutdownHooksInstalled = true;
+        let shuttingDown = false;
+        const shutdown = (signal) => {
+            if (shuttingDown) return;
+            shuttingDown = true;
+            console.log(`[shutdown] ${signal}; closing HTTP and PostgreSQL resources`);
+            const forceTimer = setTimeout(() => process.exit(1), 10000);
+            if (forceTimer.unref) forceTimer.unref();
+            const closeDb = () => {
+                try {
+                    const ending = typeof connection.end === "function" ? connection.end() : null;
+                    Promise.resolve(ending).catch((e) => console.warn("[shutdown] database close notice:", e.message)).finally(() => process.exit(0));
+                } catch (e) { process.exit(0); }
+            };
+            if (server && server.listening) server.close(closeDb);
+            else closeDb();
+        };
+        process.once("SIGTERM", () => shutdown("SIGTERM"));
+        process.once("SIGINT", () => shutdown("SIGINT"));
+    }
+    return server;
+}
+
+// Render's health check is a liveness probe, not a database-readiness gate.
+// Returning 503 while the database is merely starting can make Render restart
+// a healthy process before initialization has had a chance to finish.  The
+// separate readiness probe below is available to orchestrators that need a
+// hard database gate.
+app.get("/api/health", (req, res) => {
+    const status = startup.getStatus();
+    res.set("Cache-Control", "no-store");
+    res.status(200).json({
+        ok: true,
+        ready: status.criticalReady,
+        initialization: status.state,
+        optionalPending: status.optionalPending,
+        error: status.criticalError
+    });
 });
-server.keepAliveTimeout = 120000; // 120 seconds (Render official recommendation)
-server.headersTimeout = 120000;   // 120 seconds
+
+app.get("/api/readiness", (req, res) => {
+    const status = startup.getStatus();
+    res.set("Cache-Control", "no-store");
+    res.status(status.criticalReady ? 200 : 503).json({
+        ok: status.criticalReady,
+        ready: status.criticalReady,
+        initialization: status.state,
+        optionalPending: status.optionalPending,
+        error: status.criticalError
+    });
+});
 
 /* ==================================================================
-   PostgreSQL migration: MySQL's "ON UPDATE CURRENT_TIMESTAMP" column
-   option does not exist in PostgreSQL. The migration codemod stripped
-   it from every column definition and this block recreates the
-   behaviour with BEFORE UPDATE triggers. It runs after boot and
-   retries until every table exists (some are created by later boot
-   tasks).
+   PostgreSQL updated_at triggers.  CREATE TRIGGER is attempted only
+   when missing; duplicate-object and missing-table notices are harmless
+   on an existing/partially upgraded database.  No trigger is dropped and
+   no school row is changed by this boot task.
 ================================================================== */
 const ON_UPDATE_TRIGGER_TABLES = ["arabic_timetable_settings","calendars","class_teacher_signatures","exams","fee_structure","fee_structure2","result_publish","school_settings","signatures","student_health","tahfeedh","term_remarks","transport_assignments"];
-(function ensureUpdatedAtTriggers(attempt) {
-    const fnSql =
-        "CREATE OR REPLACE FUNCTION set_updated_at() RETURNS trigger AS " +
-        "$$ BEGIN NEW.updated_at = CURRENT_TIMESTAMP; RETURN NEW; END $$ " +
-        "LANGUAGE plpgsql";
-    connection.query(fnSql, function (fErr) {
-        if (fErr) {
-            if ((attempt || 1) < 10) return setTimeout(function () { ensureUpdatedAtTriggers((attempt || 1) + 1); }, 3000);
-            return console.log("updated_at trigger function notice:", fErr.code || fErr.message);
-        }
-        let finished = 0, failed = 0;
-        ON_UPDATE_TRIGGER_TABLES.forEach(function (tbl) {
-            const sql = "DROP TRIGGER IF EXISTS trg_set_updated_at_" + tbl + " ON \"" + tbl + "\"; " +
-                        "CREATE TRIGGER trg_set_updated_at_" + tbl + " BEFORE UPDATE ON \"" + tbl +
-                        "\" FOR EACH ROW EXECUTE FUNCTION set_updated_at()";
-            connection.query(sql, function (err) {
-                finished++;
-                if (err && err.code === "ER_NO_SUCH_TABLE") failed++;
-                if (finished === ON_UPDATE_TRIGGER_TABLES.length) {
-                    if (failed && (attempt || 1) < 20) {
-                        return setTimeout(function () { ensureUpdatedAtTriggers((attempt || 1) + 1); }, 3000);
-                    }
-                    console.log("updated_at triggers ready on " + (ON_UPDATE_TRIGGER_TABLES.length - failed) + " table(s).");
-                }
-            });
-        });
-    });
-})(1);
+startup.register("updated_at triggers", function () {
+    const statements = [
+        "CREATE FUNCTION set_updated_at() RETURNS trigger AS " +
+            "$$ BEGIN NEW.updated_at = CURRENT_TIMESTAMP; RETURN NEW; END $$ " +
+            "LANGUAGE plpgsql"
+    ].concat(ON_UPDATE_TRIGGER_TABLES.map(function (tbl) {
+        return "CREATE TRIGGER trg_set_updated_at_" + tbl + " BEFORE UPDATE ON \"" + tbl + "\" " +
+            "FOR EACH ROW EXECUTE FUNCTION set_updated_at()";
+    }));
+    // This is a schema change, not a read-only check.  It uses the same
+    // production opt-in as the other boot migrations and never replaces an
+    // existing function or trigger.
+    return runBootStatements(statements, { ignoreMissingTable: true });
+}, { attempts: 3 });
+
+// Start HTTP as soon as every route has been registered.  Essential tasks
+// still run sequentially, but a slow database can no longer leave Render with
+// an empty TCP listener and an endless browser loading indicator.
+startHttpServer();
+startup.run().catch((err) => {
+    console.error("[startup] bootstrap promise rejected:", err);
+    // run() normally resolves to a degraded status; this is a final safety
+    // net and must not produce an unhandled rejection.
+});
