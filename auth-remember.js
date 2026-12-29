@@ -198,7 +198,30 @@ function createRememberService(db, options) {
     }
 
     function whenReady(cb) {
-        return ensureTable(cb);
+        if (tableState === "ready") return cb(null);
+        /* Kick initialization if the startup task has not (successfully)
+           run yet, then wait for it - but only briefly. A page request must
+           never hang on a CREATE TABLE while the database wakes up: after
+           the bound, callers fall back to "not signed in on this request"
+           and the real failure stays visible in the logs/readiness. */
+        if (!creatingPromise) {
+            try { ensureTable(null); } catch (e) { /* reported below */ }
+        }
+        if (!creatingPromise) {
+            return cb(lastError || new Error("remembered-device table is not ready"));
+        }
+        let settled = false;
+        const finish = (err) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            cb(err || null);
+        };
+        const timer = setTimeout(() => {
+            finish(lastError || new Error("remembered-device table initialization is taking too long"));
+        }, 2000);
+        if (timer.unref) timer.unref();
+        creatingPromise.then(() => finish(null), (err) => finish(err));
     }
 
     /* Create a fresh device token. Returns the value to put in the cookie
