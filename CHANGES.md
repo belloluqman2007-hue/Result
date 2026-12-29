@@ -1,5 +1,38 @@
 # UI Modernization — Change Log
 
+## Pack 115 - 2026-12-29
+
+Owner: "After Pack 114 the Render log says `Server running on port 3000 bound to 0.0.0.0 (degraded mode)` and the site loads forever. Find the ACTUAL reason it stays degraded and why the frontend never finishes loading. Do not just change the label or hide the spinner. Do not enable `ALLOW_LEGACY_SCHEMA_MIGRATIONS`. Do not touch production data."
+
+### What production actually showed (checked live, 2026-12-29)
+
+`GET /api/health` and `/api/readiness` on the Render service returned `{"ok":true,"ready":true,"initialization":"ready","error":null}`; `/`, `/login.html`, `/me`, `/api/announcements-public` and `/api/ai/status` all answered normally, so PostgreSQL connectivity from Render was healthy at check time. (`GET /school-settings` returned `{}` - there is no `school_settings` row with `id=1`; the homepage already falls back to its built-in defaults, and creating that row is an operator data decision, not something this pack changes.) Pack 114 commit `f5d0a7f` was verified as an ancestor of `18a2a98` (the deployed merge); no Pack 114 code was missing.
+
+Two real defects nevertheless guaranteed the reported symptoms on any slow/cold boot:
+
+### Root cause 1 - the "(degraded mode)" log line was printed before initialization even ran
+
+`startHttpServer()` is called synchronously at the bottom of `server.js`, before `startup.run()`. The listen callback read `startup.getStatus().criticalReady` at bind time - always `false` then - so **every** boot, healthy or not, logged `Server running ... (degraded mode)`. The later `onCriticalSettled` hook called `startHttpServer()` again but it returned early (`if (server) return`), so the true ready verdict was never logged. Fix: the bind line is now neutral ("database initialization in progress"), and the definitive verdict - ready, or degraded **with the real error code and message** - is logged by `onCriticalSettled` when the essential tasks actually settle. Nothing is relabelled: `/api/readiness` still reports the true state.
+
+### Root cause 2 - a transient essential failure wedged the process degraded forever
+
+In `startup.js`, when a critical task failed after its retries, `run()` set `state="degraded"` and **returned** - the task was never tried again for the life of the process. A cold/unreachable database at boot, or `53300` (too many clients) while a previous Render instance was still draining its connections during a deploy, therefore meant permanent degraded mode until a manual restart, even long after the database recovered. Fix: the failure still settles honestly as degraded (readiness 503, real code + message in the log), and `startup.js` now schedules background recovery - the failed critical task is retried with backoff (3s doubling to 60s), the remaining critical and optional tasks then run, `criticalError` clears and readiness returns 200, all logged. `53300` still does not cause an immediate retry storm inside `executeTask`; recovery is deliberately slower than the failure.
+
+### Root cause 3 - returning visitors hung on the session/device-token stores while the database woke up
+
+Every request (HTML, CSS, JS) passes through `express-session` first. `MySqlSessionStore.whenReady()` queued requests until session-table initialization settled; `get()` then failed the whole request with that error when there was no in-memory copy; and `set()` - which express-session awaits before ending the response - blocked the response on the same initialization/database write. With `db.js` retrying interrupted reads, a cookie-bearing request (every returning visitor and the installed app) could stall for many seconds or 500, while an anonymous `curl` (no cookie, no store lookup) looked perfectly healthy - exactly the "service is live but the site loads forever" report. The remember-device middleware had the same unbounded-wait shape. Fix, in `server.js` (`MySqlSessionStore`, remember middleware) and `auth-remember.js`:
+
+* Initialization waits are **bounded** (session lookup ~1.5s, device-token check ~2s inside a 4s whole-middleware deadline). On timeout the request continues with the in-memory session copy, or signed-out for that request - the homepage, static files and public pages never hang or 500 because a session table is not ready yet. Timeouts are logged (throttled for sessions).
+* Session `set`/`touch`/`destroy` store to memory synchronously and persist to the database **in the background** (immediately when ready, or when initialization settles), so a response never waits on the database to end. Later rolling touches re-attempt persistence. Failures are logged, and `/api/readiness` still reports the true degraded state - this is graceful degradation, not error suppression: login itself still fails loudly while the database is genuinely down.
+* A device-token check that times out does **not** clear the device cookie, so a database hiccup can no longer forget a signed-in device.
+
+`ALLOW_LEGACY_SCHEMA_MIGRATIONS` remains off and no schema or data statement changed: the 65 skipped boot migrations are still Pack 114's operator-run, backup-gated additive migration (run `npm run backup:verify`, `npm run audit:schema`, then `npm run migrate:prod` when ready). This pack only stops those missing optional objects - and a waking database - from taking the whole site down with them.
+
+### Evidence
+
+* `test/startup-test.js` gains a recovery group: a critical task failing with `53300` settles degraded with the real code, then recovers in the background (critical ready, error cleared, optional tasks run) with no restart. **Full `npm test`: all groups pass**, including stay-signed-in (login, device tokens, logout, session memory fallback) and the Pack 114 migration-tooling tests.
+* Real-server integration against a controllable fake database (anonymous + returning-cookie requests over HTTP): healthy boot logs neutral-bind then ready with no false degraded line; a 6s session-init delay answers cookie-bearing `GET /` and `/css/style.css` in ~1.5s with 200 instead of waiting for init; a `53300` essential failure logs `DEGRADED MODE ... 53300`, keeps `GET /` at 200 in 7ms while degraded, then readiness returns to 200 by itself once the fake database recovers.
+
 ## Pack 114 - 2026-12-29
 
 Owner: "Why does production keep skipping migrations? Find out which ones are actually needed, whether the columns already exist, prepare a safe non-destructive plan with a backup, and tell me if the app is fully operational. Do not turn on ALLOW_LEGACY_SCHEMA_MIGRATIONS just to hide the warnings. Also check whether the 53300 connection exhaustion is fixed."

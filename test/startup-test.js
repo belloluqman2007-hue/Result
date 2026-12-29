@@ -78,6 +78,39 @@ async function testTimeoutAndOptionalFailure() {
     assert.deepStrictEqual(order, ["later"]);
 }
 
+async function testCriticalRecovery() {
+    /* Pack 115: a transient essential failure (cold database, brief
+       outage, 53300 while a previous deploy instance drains) used to wedge
+       the process in degraded mode for its whole lifetime. The first
+       settle must still be honest (degraded), but background recovery must
+       retry the failed critical task and finish the boot - including the
+       optional tasks - without a restart. */
+    let attempts = 0;
+    const order = [];
+    const m = manager(null, { criticalRetryDelayMs: 20, criticalRetryMaxMs: 40 });
+    m.register("flaky critical", () => {
+        attempts++;
+        if (attempts <= 2) return Promise.reject(Object.assign(new Error("too many clients already"), { code: "53300" }));
+        order.push("critical recovered");
+        return Promise.resolve();
+    }, { critical: true, attempts: 1 });
+    m.register("optional after recovery", () => { order.push("optional"); return Promise.resolve(); });
+    const first = await m.run();
+    assert.strictEqual(first.criticalReady, false, "first settle is honestly degraded");
+    assert.strictEqual(first.state, "degraded");
+    assert.strictEqual(first.criticalError.code, "53300");
+    const deadline = Date.now() + 3000;
+    let status = m.getStatus();
+    while (!status.criticalReady && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        status = m.getStatus();
+    }
+    assert.strictEqual(status.criticalReady, true, "startup recovers in the background without a restart");
+    assert.strictEqual(status.criticalError, null);
+    assert.deepStrictEqual(order, ["critical recovered", "optional"], "optional tasks run after recovery");
+    assert.ok(attempts >= 3, "the failed critical task was retried");
+}
+
 async function testProductionMigrationPolicy() {
     const production = { NODE_ENV: "production" };
     assert.strictEqual(legacySchemaMigrationAllowed("ALTER TABLE students ADD COLUMN x INT", production), false);
@@ -111,7 +144,8 @@ async function testConnectionRelease() {
     await testCallbackTaskIsNotAccepted();
     await testBoundedRetryAndConnectionLimit();
     await testTimeoutAndOptionalFailure();
+    await testCriticalRecovery();
     await testProductionMigrationPolicy();
     await testConnectionRelease();
-    console.log("startup tests: 6 groups passed");
+    console.log("startup tests: 7 groups passed");
 })().catch((err) => { console.error(err); process.exitCode = 1; });

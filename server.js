@@ -32,7 +32,24 @@ const { legacySchemaMigrationAllowed } = require("./migration-policy");
 // and the migrations below. HTTP liveness starts independently; readiness is
 // reported by /api/readiness after the essential phase.
 const startup = createStartupManager(connection, {
-    onCriticalSettled: function () { startHttpServer(); }
+    onCriticalSettled: function (status) {
+        startHttpServer();
+        /* The HTTP listener binds before initialization settles (so Render
+           always has a live port), which means the bind-time log line can
+           never know the real state. This callback is the moment the
+           essential tasks have actually settled, so THIS is where the
+           definitive ready/degraded verdict is logged - with the real
+           failure code, never a guessed label. Background recovery in
+           startup.js logs again if a degraded start later recovers. */
+        if (status && status.criticalReady) {
+            console.log("Database initialization ready; database-backed requests are ready (see /api/readiness).");
+        } else {
+            const errInfo = (status && status.criticalError) || {};
+            console.error("[startup] DEGRADED MODE: essential database initialization failed (" +
+                (errInfo.code || "STARTUP_FAILED") + (errInfo.message ? " - " + errInfo.message : "") +
+                "). Public pages remain available; background recovery keeps retrying essential initialization.");
+        }
+    }
 });
 const queryAsync = startup.query;
 const { publicSchoolKnowledge } = require("./public-school-knowledge");
@@ -252,6 +269,7 @@ class MySqlSessionStore extends session.Store {
            a database wobble can never sign anyone out mid-use. */
         this.mem = new Map();
         this.warnedFallback = false;
+        this.lastWarnAt = 0;
         // Initialization is started by the coordinated startup manager.
         // Do not fire a second CREATE TABLE from the constructor: that used
         // to race the core schema and every boot migration for connections.
@@ -293,12 +311,38 @@ class MySqlSessionStore extends session.Store {
         });
         return this.ready;
     }
+    /* Throttled warning for session-store database trouble. The failure is
+       always logged (rate-limited so an outage cannot flood the logs) and
+       reflected in /api/readiness; it is never turned into a request that
+       hangs or fails merely because the session table is unavailable. */
+    warnUnavailable(what, err) {
+        const now = Date.now();
+        if (this.lastWarnAt && now - this.lastWarnAt < 60000) return;
+        this.lastWarnAt = now;
+        console.warn("[session] " + what + " unavailable (" +
+            ((err && (err.pgCode || err.code || err.message)) || "not ready") +
+            "); continuing with the in-memory session fallback.");
+    }
+    /* Bounded wait for initialization (at most ~1.5s). A request must never
+       wait on a CREATE TABLE: after the bound the caller uses the memory
+       fallback instead of leaving the Express request pending. */
     whenReady(cb) {
         if (this.tableReady) return cb(null);
-        if (this.ready) return this.ready.then(() => cb(null), (err) => cb(err));
-        // Before the startup task runs, use the bounded memory fallback
-        // rather than leaving an Express session request pending forever.
-        return cb(this.initializationError || new Error("Session store is not initialized yet"));
+        if (!this.ready) {
+            // Before the startup task runs, use the bounded memory fallback
+            // rather than leaving an Express session request pending forever.
+            return cb(this.initializationError || new Error("Session store is not initialized yet"));
+        }
+        let settled = false;
+        const finish = (err) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            cb(err || (this.tableReady ? null : (this.initializationError || new Error("Session store is not initialized yet"))));
+        };
+        const timer = setTimeout(() => finish(new Error("Session store initialization is taking too long")), 1500);
+        if (timer.unref) timer.unref();
+        this.ready.then(() => finish(null), (err) => finish(err));
     }
     memGet(sid) {
         const entry = this.mem.get(sid);
@@ -318,66 +362,111 @@ class MySqlSessionStore extends session.Store {
         this.whenReady((readyErr) => {
             if (readyErr) {
                 const cached = this.memGet(sid);
-                // A cached session can keep an already-open page usable, but
-                // an unknown session must produce an error, not a fake logout.
-                return cached ? cb(null, cached) : cb(readyErr);
+                if (cached) return cb(null, cached);
+                /* FIX (pack 115): an unready or unreachable session table
+                   must not fail - or stall - every cookie-bearing request.
+                   That is what left returning visitors (and the installed
+                   app, which always sends its cookie) staring at an endless
+                   loading page while the database was still waking up, even
+                   for the public homepage and its static files. Answering
+                   "no session yet" lets express-session generate a fresh
+                   one so the site keeps working; the real failure is logged
+                   above and reported by /api/readiness, and the login itself
+                   still fails loudly while the database is truly down. A
+                   user whose database-backed session cannot be read during
+                   an outage may have to sign in again afterwards - honest
+                   degradation, not a silent fake success. */
+                this.warnUnavailable("session lookup", readyErr);
+                return cb(null, null);
             }
-            this.db.query("SELECT sess, expires_at FROM app_sessions WHERE sid = ?", [sid], (err, rows) => {
-                if (err) {
-                    const cached = this.memGet(sid);
-                    return cached ? cb(null, cached) : cb(err);
-                }
-                if (!rows || !rows.length) return cb(null, this.memGet(sid));
-                if (rows[0].expires_at && Number(rows[0].expires_at) < Date.now()) {
-                    return this.destroy(sid, (destroyErr) => cb(destroyErr || null, null));
-                }
-                try {
-                    const parsed = JSON.parse(rows[0].sess);
-                    const maxAge = (parsed.cookie && parsed.cookie.maxAge) || (1000 * 60 * 60 * 24 * 30);
-                    this.memSet(sid, parsed, maxAge);
-                    cb(null, parsed);
-                } catch (e) {
-                    const cached = this.memGet(sid);
-                    return cached ? cb(null, cached) : cb(e);
-                }
-            });
+            this.dbGet(sid, cb);
         });
     }
+    /* Database read with a hard bound: db.js retries interrupted reads, so
+       an unbounded wait here could stall a page for ~15s per request while
+       the database is unreachable. On timeout/error the in-memory copy (or
+       "no session") is used instead. */
+    dbGet(sid, cb) {
+        let settled = false;
+        const done = (sess) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            cb(null, sess || null);
+        };
+        const timer = setTimeout(() => {
+            this.warnUnavailable("session lookup", new Error("database read timed out"));
+            done(this.memGet(sid));
+        }, 2500);
+        if (timer.unref) timer.unref();
+        this.db.query("SELECT sess, expires_at FROM app_sessions WHERE sid = ?", [sid], (err, rows) => {
+            if (settled) return;
+            if (err) {
+                this.warnUnavailable("session lookup", err);
+                return done(this.memGet(sid));
+            }
+            if (!rows || !rows.length) return done(this.memGet(sid));
+            if (rows[0].expires_at && Number(rows[0].expires_at) < Date.now()) {
+                return this.destroy(sid, () => done(null));
+            }
+            try {
+                const parsed = JSON.parse(rows[0].sess);
+                const maxAge = (parsed.cookie && parsed.cookie.maxAge) || (1000 * 60 * 60 * 24 * 30);
+                this.memSet(sid, parsed, maxAge);
+                done(parsed);
+            } catch (e) {
+                done(this.memGet(sid));
+            }
+        });
+    }
+    /* Persistence must never delay the response: express-session waits for
+       this callback before ending the response, so waiting on a waking or
+       unreachable database here is exactly what made pages load forever.
+       The in-memory copy is stored synchronously above/below and keeps the
+       session alive in this process; the database row is written in the
+       background (immediately when ready, or as soon as initialization
+       settles when it is still running) and every later rolling touch
+       re-attempts the write. Failures are logged, never hidden. */
     set(sid, sess, cb) {
         const maxAge = (sess.cookie && sess.cookie.maxAge) || (1000 * 60 * 60 * 24 * 30);
         const expires = Date.now() + maxAge;
         const data = JSON.stringify(sess);
         this.memSet(sid, sess, maxAge);
-        this.whenReady((readyErr) => {
-            if (readyErr) return cb && cb(readyErr);
+        const persist = () => {
             this.db.query(
                 "INSERT INTO app_sessions (sid, sess, expires_at) VALUES (?,?,?) ON CONFLICT (sid) DO UPDATE SET sess = EXCLUDED.sess, expires_at = EXCLUDED.expires_at",
                 [sid, data, expires],
-                (err) => {
-                    if (err && !this.warnedFallback) {
-                        this.warnedFallback = true;
-                        console.warn("[session] database session save failed (" + (err.code || err.message) + "); the request will receive an error instead of a false success.");
-                    }
-                    cb && cb(err || null);
-                }
+                (err) => { if (err) this.warnUnavailable("session save", err); }
             );
-        });
+        };
+        if (this.tableReady) persist();
+        else if (this.ready) this.ready.then(() => { if (this.tableReady) persist(); }, () => {});
+        else this.warnUnavailable("session save", this.initializationError);
+        if (cb) cb(null);
     }
     destroy(sid, cb) {
         this.mem.delete(sid);
-        this.whenReady((readyErr) => {
-            if (readyErr) return cb && cb(readyErr);
-            this.db.query("DELETE FROM app_sessions WHERE sid = ?", [sid], (err) => cb && cb(err || null));
-        });
+        const persist = () => {
+            this.db.query("DELETE FROM app_sessions WHERE sid = ?", [sid], (err) => {
+                if (err) this.warnUnavailable("session delete", err);
+            });
+        };
+        if (this.tableReady) persist();
+        else if (this.ready) this.ready.then(() => { if (this.tableReady) persist(); }, () => {});
+        if (cb) cb(null);
     }
     touch(sid, sess, cb) {
         const maxAge = (sess.cookie && sess.cookie.maxAge) || (1000 * 60 * 60 * 24 * 30);
         const cached = this.memGet(sid);
         if (cached) this.memSet(sid, cached, maxAge);
-        this.whenReady((readyErr) => {
-            if (readyErr) return cb && cb(readyErr);
-            this.db.query("UPDATE app_sessions SET expires_at = ? WHERE sid = ?", [Date.now() + maxAge, sid], (err) => cb && cb(err || null));
-        });
+        const persist = () => {
+            this.db.query("UPDATE app_sessions SET expires_at = ? WHERE sid = ?", [Date.now() + maxAge, sid], (err) => {
+                if (err) this.warnUnavailable("session touch", err);
+            });
+        };
+        if (this.tableReady) persist();
+        else if (this.ready) this.ready.then(() => { if (this.tableReady) persist(); }, () => {});
+        if (cb) cb(null);
     }
 }
 const sessionStore = new MySqlSessionStore(connection);
@@ -526,10 +615,29 @@ app.use(function (req, res, next) {
     const token = amsCurrentDeviceToken(req);
     if (!token) return next();                                            // ordinary visitor
     if (AMS_REMEMBER_SKIP.test(req.path || "")) return next();            // static asset
+    /* FIX (pack 115): bound the whole device-token check. verify() and the
+       follow-up account read are database queries whose internal read
+       retries can otherwise stall a page for ~15s while the database is
+       unreachable. On timeout the request simply continues signed-out for
+       this request (the device cookie is NOT cleared - a database hiccup
+       must not forget the device), and the failure stays in the logs. */
+    let settled = false;
+    const proceed = function () {
+        if (settled) return;
+        settled = true;
+        clearTimeout(deadline);
+        next();
+    };
+    const deadline = setTimeout(function () {
+        console.warn("[remember] device-token check timed out; continuing signed-out for this request.");
+        proceed();
+    }, 4000);
+    if (deadline.unref) deadline.unref();
     rememberService.verify(token, function (verifyErr, row, nextExpiry) {
+        if (settled) return;
         if (verifyErr || !row) {
             amsClearDeviceCookie(res);
-            return next();
+            return proceed();
         }
         /* Keep the browser cookie alive as long as the device is used. */
         if (nextExpiry) res.cookie(rememberService.cookieName, token, amsDeviceCookieOptions());
@@ -539,23 +647,25 @@ app.use(function (req, res, next) {
             req.session.portalStudentId = row.subject_id;
             req.session.portalStudentIds = [row.subject_id];
             return portalFamilyIds(row.subject_id, function (familyErr, ids) {
+                if (settled) return;
                 if (!familyErr && ids && ids.length) req.session.portalStudentIds = ids;
-                next();
+                proceed();
             });
         }
 
         /* Staff: re-read the account so a deleted or changed account is
            honoured instead of trusting a stale token. */
         connection.query("SELECT id, username, role FROM users WHERE id = ?", [row.subject_id], function (userErr, users) {
+            if (settled) return;
             if (userErr || !users || !users.length) {
                 rememberService.revokeBySelector(row.selector, function () {});
                 amsClearDeviceCookie(res);
-                return next();
+                return proceed();
             }
             req.session.userId = users[0].id;
             req.session.username = users[0].username;
             req.session.role = users[0].role;
-            next();
+            proceed();
         });
     });
 });
@@ -12344,8 +12454,14 @@ let shutdownHooksInstalled = false;
 function startHttpServer() {
     if (server) return server;
     server = app.listen(PORT, "0.0.0.0", () => {
-        const status = startup.getStatus();
-        console.log(`Server running on port ${PORT} bound to 0.0.0.0 (${status.criticalReady ? "database initialization ready" : "degraded mode"})`);
+        /* The listener binds immediately, before essential initialization
+           has settled, so this line must not claim a verdict either way.
+           (Pack 115: this used to read startup.getStatus() here, which was
+           always "not ready yet" at bind time - so EVERY healthy boot
+           logged "(degraded mode)" and stayed misleading forever.) The
+           definitive ready/degraded line is logged by onCriticalSettled
+           when initialization actually settles, and again on recovery. */
+        console.log(`Server running on port ${PORT} bound to 0.0.0.0 (database initialization in progress; definitive status follows - see /api/readiness)`);
     });
     server.keepAliveTimeout = 120000; // Render recommendation
     server.headersTimeout = 120000;

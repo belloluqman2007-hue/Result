@@ -71,6 +71,16 @@ function createStartupManager(db, options) {
     let criticalSettled = false;
     let runPromise = null;
     let optionalPending = 0;
+    /* Background recovery for essential tasks. A database that is merely
+       cold, briefly unreachable, or momentarily out of client slots (53300
+       while a previous deploy instance is still draining) must not leave
+       the process degraded for its whole lifetime: after the honest
+       degraded settle, the failed critical task is retried with backoff
+       until it succeeds, then the remaining tasks run as normal. */
+    const retryInitialMs = Math.max(1, Number(opts.criticalRetryDelayMs) || 3000);
+    const retryMaxMs = Math.max(retryInitialMs, Number(opts.criticalRetryMaxMs) || 60000);
+    let recoveryDelayMs = retryInitialMs;
+    let recoveryTimer = null;
 
     /* Support both the real adapter's Promise form and callback-only test
        doubles.  A callback and a returned Promise may both arrive; settle
@@ -178,7 +188,7 @@ function createStartupManager(db, options) {
                     message: String(e && e.message || e).slice(0, 300),
                     attempt: attempt
                 });
-                logger.warn("[startup] " + task.name + " failed: " + (e && (e.pgCode || e.code || e.message) || e));
+                logger.warn("[startup] " + task.name + " failed: " + errorCode(e) + " - " + String((e && e.message) || e).slice(0, 300));
                 if (attempt >= attempts || !isRetryable(e) || e.code === "STARTUP_TIMEOUT") return false;
                 const wait = Math.min(2000, 250 * Math.pow(2, attempt - 1));
                 logger.warn("[startup] retrying " + task.name + " in " + wait + "ms");
@@ -188,45 +198,107 @@ function createStartupManager(db, options) {
         return false;
     }
 
+    function criticalFailure(task) {
+        const failed = results.filter((r) => r.name === task.name && !r.ok).slice(-1)[0] || {};
+        criticalError = {
+            code: failed.error || "STARTUP_FAILED",
+            // Do not expose database URLs/credentials through a
+            // public health response; detailed errors stay in logs.
+            message: failed.error === "STARTUP_TIMEOUT"
+                ? "Essential database initialization timed out."
+                : "Essential database initialization failed (" + (failed.error || "STARTUP_FAILED") + "). See server logs."
+        };
+        // The optional tasks have not run yet; background recovery below
+        // runs them once the essential tasks finally succeed.
+        optionalPending = tasks.filter((t) => !t.critical).length;
+        state = "degraded";
+        logger.error("[startup] Essential initialization failed (" + (failed.error || "STARTUP_FAILED") + (failed.message ? "): " + failed.message : ")") +
+            ". Database-backed requests will return honest errors. Public pages remain available. Background recovery will keep retrying.");
+    }
+
+    /* Run critical tasks from index `fromIndex`.  Resolves to the index of
+       the task that failed, or -1 when every critical task succeeded. */
+    async function runCriticalFrom(fromIndex) {
+        const critical = tasks.filter((t) => t.critical);
+        for (let i = fromIndex; i < critical.length; i++) {
+            const ok = await executeTask(critical[i]);
+            if (!ok) {
+                criticalFailure(critical[i]);
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    function scheduleCriticalRecovery(fromIndex) {
+        /* Single-flight by construction: only the initial run() settle or a
+           settled resumeCritical() failure can schedule, and resumeCritical
+           only runs from the timer scheduled here - so one timer at a time
+           is guaranteed without an extra in-flight flag. */
+        if (recoveryTimer) return;
+        const taskName = (tasks.filter((t) => t.critical)[fromIndex] || {}).name || "essential task";
+        const wait = recoveryDelayMs;
+        recoveryDelayMs = Math.min(retryMaxMs, recoveryDelayMs * 2);
+        logger.warn("[startup] Retrying essential initialization (" + taskName + ") in " + wait + "ms...");
+        recoveryTimer = setTimeout(() => {
+            recoveryTimer = null;
+            resumeCritical(fromIndex).catch((e) => {
+                logger.error("[startup] Unexpected bootstrap failure during recovery:", e);
+                scheduleCriticalRecovery(fromIndex);
+            });
+        }, wait);
+        // The listening HTTP server keeps the process alive in production;
+        // an unref'd timer still fires then, but never pins a test process.
+        if (recoveryTimer.unref) recoveryTimer.unref();
+    }
+
+    async function resumeCritical(fromIndex) {
+        const failedAt = await runCriticalFrom(fromIndex);
+        if (failedAt >= 0) {
+            scheduleCriticalRecovery(failedAt);
+            return;
+        }
+        criticalReady = true;
+        criticalError = null;
+        recoveryDelayMs = retryInitialMs;
+        state = "critical-ready";
+        logger.log("[startup] Essential initialization recovered; database-backed requests are ready again.");
+        finishCriticalSettled();
+        await runOptionalTasks();
+    }
+
+    async function runOptionalTasks() {
+        for (const task of tasks.filter((t) => !t.critical)) {
+            try { await executeTask(task); }
+            finally { optionalPending = Math.max(0, optionalPending - 1); }
+            // A timed-out task may still own a database operation.  Do
+            // not overlap the next migration with that unfinished work.
+            const last = results[results.length - 1];
+            if (last && last.error === "STARTUP_TIMEOUT") break;
+        }
+        state = results.some((r) => !r.ok) ? "ready-with-warnings" : "ready";
+        return getStatus();
+    }
+
     async function run() {
         if (runPromise) return runPromise;
         state = "starting";
         optionalPending = tasks.filter((t) => !t.critical).length;
         runPromise = (async function () {
-            const critical = tasks.filter((t) => t.critical);
-            for (const task of critical) {
-                const ok = await executeTask(task);
-                if (!ok) {
-                    const failed = results.filter((r) => r.name === task.name && !r.ok).slice(-1)[0] || {};
-                    criticalError = {
-                        code: failed.error || "STARTUP_FAILED",
-                        // Do not expose database URLs/credentials through a
-                        // public health response; detailed errors stay in logs.
-                        message: failed.error === "STARTUP_TIMEOUT"
-                            ? "Essential database initialization timed out."
-                            : "Essential database initialization failed (" + (failed.error || "STARTUP_FAILED") + "). See server logs."
-                    };
-                    optionalPending = 0;
-                    state = "degraded";
-                    logger.error("[startup] Essential initialization failed; database-backed requests will return honest errors. Public pages remain available.");
-                    finishCriticalSettled();
-                    return getStatus();
-                }
+            const failedAt = await runCriticalFrom(0);
+            if (failedAt >= 0) {
+                // Honest degraded settle (readiness reports it, the log
+                // names the real error), and background recovery keeps
+                // retrying so a transient boot failure cannot wedge the
+                // process for its whole lifetime.
+                finishCriticalSettled();
+                scheduleCriticalRecovery(failedAt);
+                return getStatus();
             }
             criticalReady = true;
             state = "critical-ready";
             finishCriticalSettled();
-
-            for (const task of tasks.filter((t) => !t.critical)) {
-                try { await executeTask(task); }
-                finally { optionalPending = Math.max(0, optionalPending - 1); }
-                // A timed-out task may still own a database operation.  Do
-                // not overlap the next migration with that unfinished work.
-                const last = results[results.length - 1];
-                if (last && last.error === "STARTUP_TIMEOUT") break;
-            }
-            state = results.some((r) => !r.ok) ? "ready-with-warnings" : "ready";
-            return getStatus();
+            return runOptionalTasks();
         })().catch((e) => {
             criticalError = criticalError || { code: errorCode(e), message: e && e.message };
             state = "degraded";
