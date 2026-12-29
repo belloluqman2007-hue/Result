@@ -1964,7 +1964,11 @@ function schemaErrorCode(err) {
 }
 function isDuplicateSchemaError(err) {
     const code = schemaErrorCode(err);
-    return ["ER_DUP_FIELDNAME", "ER_DUP_KEYNAME", "42701", "42P07", "42710"].includes(code) ||
+    // 42723 = duplicate_function: creating set_updated_at() a second time
+    // (for example after the operator-run migration already made it) must be
+    // a harmless notice, otherwise the trigger task aborts before it can
+    // create any trigger.
+    return ["ER_DUP_FIELDNAME", "ER_DUP_KEYNAME", "42701", "42P07", "42710", "42723"].includes(code) ||
         /duplicate column|duplicate object|already exists/i.test(String(err && err.message || ""));
 }
 function isMissingTableError(err) {
@@ -2006,7 +2010,10 @@ async function runBootStatements(statements, options) {
 
 function registerBootStatements(name, statements, options) {
     const opts = Object.assign({ attempts: 3 }, options || {});
-    startup.register(name, function () { return runBootStatements(statements); }, opts);
+    // FIX: the per-statement options (ignoreMissingTable) used to be dropped
+    // here, so a task that ran before its table existed could not be made
+    // tolerant of that.  They are now forwarded to runBootStatements.
+    startup.register(name, function () { return runBootStatements(statements, opts); }, opts);
 }
 
 registerBootStatements("add-on tables", addonTables);
@@ -2081,14 +2088,6 @@ registerBootStatements("pack 85 health schema", [
     `ALTER TABLE student_health ADD COLUMN IF NOT EXISTS special_needs TEXT`
 ]);
 
-registerBootStatements("pack 28 messaging schema", [
-    `ALTER TABLE messages ADD COLUMN IF NOT EXISTS thread VARCHAR(8) NOT NULL DEFAULT 'admin'`,
-    `ALTER TABLE messages ADD COLUMN IF NOT EXISTS kind VARCHAR(8) NOT NULL DEFAULT 'text'`,
-    `ALTER TABLE messages ADD COLUMN IF NOT EXISTS duration INT NULL`,
-    `ALTER TABLE messages ADD COLUMN IF NOT EXISTS voice_data BYTEA NULL`,
-    `ALTER TABLE messages ADD COLUMN IF NOT EXISTS voice_mime VARCHAR(64) NULL`
-]);
-
 registerBootStatements("pack 29 AI configuration schema", [
     `CREATE TABLE IF NOT EXISTS ai_config (
         id SMALLINT PRIMARY KEY DEFAULT 1,
@@ -2159,6 +2158,18 @@ registerBootStatements("pack 23 messaging schema", [
     )`,
     `ALTER TABLE students ADD COLUMN IF NOT EXISTS portal_password VARCHAR(255) NULL`
 ]);
+
+/* ORDER MATTERS: these ALTERs must run AFTER the task above that creates the
+   messages table, otherwise a brand-new database 42P01s on its first boot and
+   the chat columns only appear after a second restart.  ignoreMissingTable
+   stays on as a belt-and-braces guard for a database where creation failed. */
+registerBootStatements("pack 28 messaging schema", [
+    `ALTER TABLE messages ADD COLUMN IF NOT EXISTS thread VARCHAR(8) NOT NULL DEFAULT 'admin'`,
+    `ALTER TABLE messages ADD COLUMN IF NOT EXISTS kind VARCHAR(8) NOT NULL DEFAULT 'text'`,
+    `ALTER TABLE messages ADD COLUMN IF NOT EXISTS duration INT NULL`,
+    `ALTER TABLE messages ADD COLUMN IF NOT EXISTS voice_data BYTEA NULL`,
+    `ALTER TABLE messages ADD COLUMN IF NOT EXISTS voice_mime VARCHAR(64) NULL`
+], { ignoreMissingTable: true });
 
 registerBootStatements("pack 86 staff message schema", [
     `ALTER TABLE messages ADD COLUMN IF NOT EXISTS message_type VARCHAR(20) NOT NULL DEFAULT 'parent'`
