@@ -21,7 +21,7 @@
   // this runs, so a parent never retypes the ID and surname on a device they
   // already trust.
   fetch("/portal/me", { credentials: "same-origin" })
-    .then(function (r) { return r.json(); })
+    .then(function (r) { return window.amsParseJSON ? window.amsParseJSON(r) : r.json(); })
     .then(function (p) {
       if (p && p.loggedIn) window.location.replace("portal.html");
     })
@@ -59,6 +59,7 @@
 
     var remember = rememberBox ? rememberBox.checked : true;
 
+    window.amsClearError();
     fetch("/portal-login", {
       method: "POST",
       credentials: "same-origin",
@@ -66,7 +67,8 @@
       body: JSON.stringify({ student_id: studentId, password: password, remember: remember })
     })
       .then(function (response) {
-        return response.json().then(function (data) {
+        var parsing = window.amsParseJSON ? window.amsParseJSON(response) : response.json();
+        return parsing.then(function (data) {
           if (!response.ok) throw new Error(data.message || "Login failed");
           return data;
         });
@@ -77,8 +79,14 @@
         window.location.href = "portal.html";
       })
       .catch(function (error) {
-        errorBox.textContent = error.message || "Invalid Student ID or surname.";
+        var message = error && error.name === "TimeoutError"
+          ? "The school server is taking too long to respond. Your details were not lost; please try again."
+          : (error && error.message) || "Invalid Student ID or surname. The server may be unavailable.";
+        errorBox.textContent = message;
         errorBox.style.display = "block";
+        // The form's inline error remains visible; the banner also explains
+        // that this is a connectivity problem rather than a false success.
+        window.amsShowError(message);
       })
       .finally(function () {
         btn.disabled = false;

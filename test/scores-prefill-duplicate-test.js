@@ -820,14 +820,14 @@ async function serverTests() {
     const tok = await request(port, "GET", "/api/csrf-token", { cookie: cookie });
     const csrf = tok.json && tok.json.csrfToken;
 
-    /* ---- the boot heal: the exact duplicate pair (1 + 2) is merged ---- */
+    /* ---- boot is a read-only audit, never a data-destroying migration ---- */
     const before = trail();
     const bootDeletes = before.filter(function (l) { return /^##DELETE## /.test(l); });
-    ok(bootDeletes.length === 1 && /^##DELETE## 1$/.test(bootDeletes[0]),
-      "pack-112 boot step merges the EXACT duplicate pair - newest (id 2) kept, id 1 removed",
+    ok(bootDeletes.length === 0,
+      "pack-112 boot audit preserves the exact duplicate pair instead of deleting id 1",
       JSON.stringify(bootDeletes));
-    ok(before.filter(function (l) { return /^##DELETE## /.test(l); }).every(function (l) { return l.split("##DELETE## ")[1].split(",").length === 1; }),
-      "only an identical copy is ever deleted (the English score with other marks is untouched)");
+    ok(!before.some(function (l) { return /DELETE FROM results/i.test(l); }),
+      "no result row is deleted by application startup");
 
     /* ---- /search-result lists one row per term+session+subject ---- */
     const search = await request(port, "GET", "/search-result/AM%2F24%2F001", { cookie: cookie });

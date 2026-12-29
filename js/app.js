@@ -27,7 +27,10 @@ function checkAuth() {
                 window.location.href = "login.html";
             }
         })
-        .catch(error => console.log(error));
+        .catch(error => {
+            console.log(error);
+            if (window.amsShowError) window.amsShowError("Could not verify the school session. Check your connection and try again.");
+        });
 }
 
 function logout() {
@@ -902,9 +905,15 @@ function loadSubjects() {
         .then(subjects => {
             // A newer class pick already answered - this one is stale.
             if (requestId !== amsSubjectRequestId) return;
-            drawSubjects(Array.isArray(subjects) ? subjects : []);
+            if (!Array.isArray(subjects)) throw new Error("Subjects returned an invalid response");
+            drawSubjects(subjects);
         })
-        .catch(error => console.log(error));
+        .catch(error => {
+            console.log(error);
+            if (requestId !== amsSubjectRequestId) return;
+            subjectSelect.innerHTML = '<option value="">Could not load subjects - check connection</option>';
+            amsSubjectDropSignature = "error";
+        });
 
 }
 
@@ -1091,7 +1100,10 @@ document.addEventListener("DOMContentLoaded", function () {
             }
 
         })
-        .catch(error => console.log(error));
+        .catch(error => {
+            console.log(error);
+            if (window.amsShowError) window.amsShowError("Could not load the dashboard summary. Check your connection and try again.");
+        });
 
 });
 
