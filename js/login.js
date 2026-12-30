@@ -111,9 +111,17 @@
         window.location.href = nextDestination();
       })
       .catch(function (error) {
-        var message = error && error.name === "TimeoutError"
+        /* FIX (connectivity): a timeout means the SERVER was slow, a
+           rejected fetch while the device is online means the server
+           could not be reached — neither is proof the user's internet
+           is down. classified.kind "unknown" keeps the server's own
+           message (wrong password etc.) untouched. */
+        var classified = window.amsClassifyError ? window.amsClassifyError(error) : null;
+        var message = classified && classified.kind !== "unknown"
+          ? classified.message
+          : (error && error.name === "TimeoutError"
           ? "The school server is taking too long to respond. Please try again."
-          : (error && error.message) || "Invalid username or password. The server may be unavailable.";
+          : (error && error.message) || "Invalid username or password. The server may be unavailable.");
         showError(message);
         if (window.amsShowError) window.amsShowError(message);
         if (submitBtn) {

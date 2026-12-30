@@ -417,12 +417,18 @@
       function fetchWithTimeout(url, opts, timeoutMs) {
         return new Promise(function (resolve, reject) {
           var done = false;
+          var controller = (typeof AbortController !== "undefined") ? new AbortController() : null;
           var timer = setTimeout(function () {
             if (done) return;
             done = true;
-            reject(new Error("timeout"));
+            if (controller) { try { controller.abort(); } catch (e) {} }
+            var err = new Error("timeout");
+            err.name = "TimeoutError";
+            reject(err);
           }, timeoutMs);
-          fetch(url, opts)
+          var finalOpts = Object.assign({}, opts || {});
+          if (controller && !finalOpts.signal) finalOpts.signal = controller.signal;
+          fetch(url, finalOpts)
             .then(function (res) {
               if (done) return;
               done = true;
@@ -455,10 +461,9 @@
                 return baseUrl;
               }).catch(function () { return baseUrl; });
             }
-            throw new Error("non-200");
-          })
-          .catch(function () {
-            // 2. Fallback opaque probe (works even before /api/app-config is deployed)
+            /* The server ANSWERED but without /api/app-config (a very old
+               deployment): confirm it is really there with the opaque
+               manifest probe, which needs no CORS headers. */
             return fetchWithTimeout(
               baseUrl + "/manifest.webmanifest?t=" + stamp,
               { method: "GET", mode: "no-cors", cache: "no-store" },
@@ -467,16 +472,39 @@
               return baseUrl;
             });
           });
+        /* FIX (connectivity): a network failure or timeout reaching this
+           candidate is NOT retried against the same host here. The old
+           code fell through to a second probe of the same dead server,
+           doubling every wait — with two candidate servers and ten
+           rounds that added up to several minutes of spinner before
+           any message appeared. A failed candidate now fails fast and
+           the overall deadline in startConnection bounds the whole
+           connection attempt. */
       }
 
       var activeRun = 0;
 
-      function showOffline(msg) {
+      /* FIX (connectivity): the failure screen now names the actual
+         failure. "No internet" is claimed only when this phone itself
+         reports it is offline; every other failure is the school
+         server being unreachable or still waking up. */
+      function showOffline(msg, isDeviceOffline) {
         statusSpinner.style.display = "none";
         progressTrack.style.display = "none";
-        statusTitle.textContent = "Unable to Reach School Server";
-        statusHint.textContent = msg || "Please check your mobile data or Wi-Fi connection and tap Reconnect.";
+        statusTitle.textContent = isDeviceOffline ? "No Internet Connection" : "Unable to Reach School Server";
+        statusHint.textContent = msg || (isDeviceOffline
+          ? "No internet connection detected on this phone. Turn on mobile data or Wi-Fi and tap Reconnect."
+          : "Your internet connection looks available, but the school server could not be reached. Please tap Reconnect in a moment.");
         offlineActions.classList.add("visible");
+      }
+
+      function giveUp(runId) {
+        if (runId !== activeRun) return;
+        if (navigator.onLine === false) {
+          showOffline("No internet connection detected on this phone. Turn on mobile data or Wi-Fi and tap Reconnect.", true);
+        } else {
+          showOffline("Your internet connection looks available, but the school server did not respond in time. It may still be waking up - please tap Reconnect in a moment, or check the Server URL Settings if this keeps happening.", false);
+        }
       }
 
       function startConnection() {
@@ -489,44 +517,65 @@
         statusHint.textContent = "Opening your live results, classes, and school dashboard.";
 
         if (navigator.onLine === false) {
-          showOffline("No internet connection detected on this phone. Turn on mobile data or Wi-Fi and tap Reconnect.");
+          showOffline("No internet connection detected on this phone. Turn on mobile data or Wi-Fi and tap Reconnect.", true);
           return;
         }
 
         var servers = candidateServers();
-        var maxAttempts = 10; // ~45s window to comfortably ride out Render cold start
+        /* FIX (connectivity): ONE overall deadline for the whole
+           connection attempt. The old loop counted attempts, but each
+           attempt could itself take tens of seconds (two sequential
+           probes per candidate), so the spinner could run for several
+           minutes before saying anything. Now every probe is also
+           capped by the time left in this window, and the failure
+           screen appears promptly when the window closes. The window
+           is still long enough to ride out a Render cold start, and
+           the hint text updates while waiting (waking server vs. still
+           trying) instead of sitting on one static line. */
+        var OVERALL_MS = 55000;
+        var startedAt = Date.now();
         var attempt = 0;
 
         var wakeHintTimer = setTimeout(function () {
           if (runId !== activeRun) return;
           statusTitle.textContent = "Waking up school server\u2026";
-          statusHint.textContent = "First connection of the day can take up to 25 seconds. Please hold on\u2026";
+          statusHint.textContent = "First connection of the day can take a while. Please hold on\u2026";
           progressBar.style.width = "55%";
         }, 3600);
 
         function tryRound() {
           if (runId !== activeRun) return;
+          if (Date.now() - startedAt >= OVERALL_MS) {
+            clearTimeout(wakeHintTimer);
+            giveUp(runId);
+            return;
+          }
           attempt++;
           var pct = Math.min(92, 20 + attempt * 8);
           progressBar.style.width = pct + "%";
+          if (attempt > 2) {
+            statusHint.textContent = "Still connecting to the school server\u2026 (try " + attempt + ")";
+          }
 
-          // Probe primary first; on later attempts also race fallback deployments
+          // Probe primary first; on later attempts also try fallback deployments
           var pool = attempt === 1 ? [servers[0]] : servers;
           var idx = 0;
 
           function nextInPool() {
             if (runId !== activeRun) return;
             if (idx >= pool.length) {
-              if (attempt < maxAttempts) {
-                setTimeout(tryRound, 2000);
-              } else {
-                clearTimeout(wakeHintTimer);
-                showOffline("The school server did not respond in time. Please check your connection and tap Reconnect.");
-              }
+              setTimeout(tryRound, 1500);
+              return;
+            }
+            var remainingMs = OVERALL_MS - (Date.now() - startedAt);
+            if (remainingMs <= 500) {
+              clearTimeout(wakeHintTimer);
+              giveUp(runId);
               return;
             }
             var candidate = pool[idx++];
-            probeServer(candidate, attempt === 1 ? 6500 : 8000)
+            var probeTimeout = Math.min(attempt === 1 ? 6000 : 5000, remainingMs);
+            probeServer(candidate, probeTimeout)
               .then(function (resolvedBase) {
                 if (runId !== activeRun) return;
                 clearTimeout(wakeHintTimer);

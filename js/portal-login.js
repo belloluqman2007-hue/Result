@@ -79,9 +79,15 @@
         window.location.href = "portal.html";
       })
       .catch(function (error) {
-        var message = error && error.name === "TimeoutError"
+        /* FIX (connectivity): timeout / unreachable-server states are
+           named as server problems, not as the parent's internet. A
+           server-sent message (wrong surname etc.) is kept as-is. */
+        var classified = window.amsClassifyError ? window.amsClassifyError(error) : null;
+        var message = classified && classified.kind !== "unknown"
+          ? classified.message
+          : (error && error.name === "TimeoutError"
           ? "The school server is taking too long to respond. Your details were not lost; please try again."
-          : (error && error.message) || "Invalid Student ID or surname. The server may be unavailable.";
+          : (error && error.message) || "Invalid Student ID or surname. The server may be unavailable.");
         errorBox.textContent = message;
         errorBox.style.display = "block";
         // The form's inline error remains visible; the banner also explains
