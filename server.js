@@ -1450,6 +1450,22 @@ function backupStudentPhoto(studentId, filePath) {
    reaches the browser as-is. Covers both / and /index.html. */
 app.get(["/", "/index.html"], amsIndexHtml);
 
+/* FIX (connectivity v78): serve the service worker with no-cache so a
+   phone's update check always fetches the freshest sw.js instead of a
+   cached copy. A phone still controlled by an older worker must be
+   able to pick up worker fixes on the very next check — during a
+   Render cold start that check has to revalidate rather than replay
+   a stale script. MUST come before express.static. */
+app.get("/sw.js", (req, res) => {
+    res.type("application/javascript; charset=utf-8");
+    res.set("Cache-Control", "no-cache");
+    res.set("Service-Worker-Allowed", "/");
+    fs.readFile(path.join(__dirname, "sw.js"), "utf8", (err, body) => {
+        if (err) return res.status(500).send("Failed to load the service worker.");
+        res.send(body);
+    });
+});
+
 app.use(express.static(__dirname));
 
 /* ==================================================================

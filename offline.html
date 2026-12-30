@@ -74,11 +74,67 @@
     <p>No internet connection detected. Your school data is safe in the cloud &mdash; please check your network and try again.</p>
     <button onclick="window.location.reload()">Try Again</button>
   </div>
+  <!-- Deadline helper first (shared contract: any fetch on this page goes
+       through js/http.js). It is precached by sw.js, so it is available
+       offline too; if it somehow fails to load, the inline script below
+       still runs with its own bounded fetch. -->
+  <script src="js/http.js"></script>
   <script>
     /* FIX (connectivity): this page is shown by sw.js ONLY when the device
        itself reports it is offline. As soon as the connection returns,
        reload automatically instead of leaving the user on this screen. */
     window.addEventListener("online", function () { window.location.reload(); });
+
+    /* FIX (connectivity v78): escape an outdated worker from THIS page.
+       Previously this page ran nothing that could fetch a newer
+       service worker, so a phone stuck on an old worker (long cold-
+       start wait -> this cached page -> repeat) could sit here
+       forever. Now the page registers sw.js, forces an update check,
+       reloads when a new worker takes control, and polls
+       /api/readiness so it recovers by itself the moment the server
+       answers — unless this page itself was the requested URL, where
+       reloading would just loop on the same page. */
+    (function () {
+      var reloading = false;
+      function reloadOnce() {
+        if (reloading) return;
+        reloading = true;
+        window.location.reload();
+      }
+      if ("serviceWorker" in navigator) {
+        var hadController = !!navigator.serviceWorker.controller;
+        navigator.serviceWorker.addEventListener("controllerchange", function () {
+          if (hadController) reloadOnce();
+        });
+        navigator.serviceWorker
+          .register("sw.js", { scope: "./" })
+          .then(function (reg) {
+            if (reg && typeof reg.update === "function") return reg.update();
+            return null;
+          })
+          .catch(function () { /* offline: the poll below keeps trying */ });
+      }
+      if (!/offline\.html$/.test(window.location.pathname) && "fetch" in window) {
+        (function poll() {
+          var ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+          var timer = setTimeout(function () {
+            if (ctrl) { try { ctrl.abort(); } catch (e) { /* settled */ } }
+          }, 6000);
+          var opts = { cache: "no-store", credentials: "same-origin" };
+          if (ctrl) opts.signal = ctrl.signal;
+          fetch("/api/readiness", opts)
+            .then(function (res) {
+              clearTimeout(timer);
+              if (res.ok) { reloadOnce(); return; }
+              setTimeout(poll, 5000);
+            })
+            .catch(function () {
+              clearTimeout(timer);
+              setTimeout(poll, 5000);
+            });
+        })();
+      }
+    })();
   </script>
 </body>
 </html>
