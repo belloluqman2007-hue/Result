@@ -61,6 +61,36 @@
     /* FIX 4/5: backoff between retries (ms). */
     var RETRY_DELAYS = [500, 1500];
 
+    /* FIX 6 (connectivity): a logical GET has ONE deadline, shared by all
+       of its attempts. Previously each retry got a fresh 15s timeout from
+       js/http.js, so one hung read could spin for ~47s (3 attempts plus
+       delays) — and a write could wait that long just to fetch a CSRF
+       token. Fast failures (the 500-while-the-database-wakes case this
+       retry exists for) still retry exactly as before, inside the same
+       overall budget; a hanging attempt consumes the budget instead of
+       multiplying it. The budget defaults to the http.js timeout (15s,
+       or window.AMS_REQUEST_TIMEOUT_MS / a caller's amsTimeout). */
+    function logicalBudgetMs(options) {
+        var v = Number((options && (options.amsTimeout || options.timeout)) || window.AMS_REQUEST_TIMEOUT_MS);
+        return (Number.isFinite(v) && v > 0) ? v : 15000;
+    }
+    function logicalTimeoutError(url, budget) {
+        var err = new Error("The request to " + urlText(url) + " took too long. Please try again.");
+        err.name = "TimeoutError";
+        err.code = "AMS_REQUEST_TIMEOUT";
+        err.kind = "timeout";
+        err.timeoutMs = budget;
+        return err;
+    }
+    /* Milliseconds left for one more attempt after the next backoff, or
+       null when another attempt would only start past the deadline. */
+    function retryWindowMs(options, attempt, startedAt) {
+        var budget = logicalBudgetMs(options);
+        var elapsed = Date.now() - startedAt;
+        var remaining = budget - elapsed - RETRY_DELAYS[attempt];
+        return remaining > 0 ? remaining : null;
+    }
+
     /* FIX 5b: statuses that are worth asking a second time — but only for a
        read. 502/503/504 is Render's free tier waking up; 500 is what a
        half-ready database answers while its boot repairs are still running. */
@@ -98,10 +128,22 @@
        reset, connection drop, offline blip); a real HTTP answer resolves.
        Either way an idempotent read gets the retry budget, a write never
        does, and a response that is returned was never consumed. */
-    function fetchWithRetry(url, options, attempt) {
+    function fetchWithRetry(url, options, attempt, startedAt) {
+        var started = (typeof startedAt === "number") ? startedAt : Date.now();
+        var budget = logicalBudgetMs(options);
+        var remaining = budget - (Date.now() - started);
+        if (remaining <= 0) {
+            return Promise.reject(logicalTimeoutError(url, budget));
+        }
         var idempotent = isIdempotent(url, options);
         var canRetry = idempotent && attempt < RETRY_DELAYS.length;
-        return nativeFetch(url, options).then(function (resp) {
+        /* FIX 6: this attempt may only use what is left of the logical
+           budget. js/http.js (the usual nativeFetch here) honours
+           amsTimeout and strips it before the real fetch; a bare native
+           fetch simply ignores the unknown key. */
+        var attemptOptions = Object.assign({}, options || {});
+        attemptOptions.amsTimeout = remaining;
+        return nativeFetch(url, attemptOptions).then(function (resp) {
             if (!canRetry || !resp || !retryableStatus(resp.status)) {
                 if (resp && resp.status >= 400) {
                     /* FIX 5a: name the endpoint, not this file. */
@@ -110,16 +152,25 @@
                 }
                 return resp;
             }
+            if (retryWindowMs(options, attempt, started) === null) {
+                /* Out of logical budget: hand the honest HTTP answer (for
+                   example the database's 503) to the page instead of
+                   starting an attempt that can only time out. */
+                console.warn("[fetch] " + methodOf(url, options) + " " + urlText(url) +
+                    " -> HTTP " + resp.status + "; not retrying, the request deadline is spent");
+                return resp;
+            }
             console.warn("[fetch] " + methodOf(url, options) + " " + urlText(url) + " -> HTTP " + resp.status +
                 "; retrying (" + (attempt + 1) + "/" + RETRY_DELAYS.length + ")");
             try { if (resp.body && resp.body.cancel) resp.body.cancel(); } catch (e) {}
             return wait(RETRY_DELAYS[attempt], function () {
-                return fetchWithRetry(url, options, attempt + 1);
+                return fetchWithRetry(url, options, attempt + 1, started);
             });
         }, function (err) {
             if (!canRetry) throw err;
+            if (retryWindowMs(options, attempt, started) === null) throw err;
             return wait(RETRY_DELAYS[attempt], function () {
-                return fetchWithRetry(url, options, attempt + 1);
+                return fetchWithRetry(url, options, attempt + 1, started);
             }).catch(function (err2) {
                 console.warn("[fetch] " + methodOf(url, options) + " " + urlText(url) +
                     " failed after " + (attempt + 1) + " tries: " + (err2 && (err2.name + ": " + err2.message) || err2) +

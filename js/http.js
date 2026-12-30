@@ -31,12 +31,67 @@
         return text.split("?")[0];
     }
 
+    /* FIX (connectivity): classify every failure so the UI never blames
+       the user's internet for a slow or unreachable SERVER. A timeout
+       means the server did not answer in time; "offline" is only ever
+       reported when the browser itself says this device is offline. */
+    function deviceOffline() {
+        return typeof navigator !== "undefined" && navigator.onLine === false;
+    }
+
+    function annotate(err, kind) {
+        try {
+            if (err && typeof err === "object") {
+                err.kind = kind;
+                err.category = kind;
+                err.offline = deviceOffline();
+            }
+        } catch (e) { /* a frozen error object keeps working as before */ }
+        return err;
+    }
+
+    function amsClassifyError(err) {
+        var kind = (err && (err.kind || err.category)) || "";
+        var message = String((err && err.message) || "");
+        if (!kind) {
+            if (err && (err.code === "AMS_REQUEST_TIMEOUT" || err.name === "TimeoutError")) kind = "timeout";
+            else if (err && err.name === "InvalidResponseError") kind = "invalid-response";
+            else if (err && (err.status === 503 || err.status === 502 || err.status === 504)) kind = "server-error";
+            else if (/failed to fetch|networkerror|load failed|network request failed/i.test(message)) {
+                kind = deviceOffline() ? "offline" : "network";
+            } else kind = "unknown";
+        }
+        var text;
+        if (kind === "timeout") {
+            text = "The school server took too long to respond. It may be waking up or busy - please try again in a moment.";
+        } else if (kind === "offline") {
+            text = "No internet connection detected on this device. Turn on mobile data or Wi-Fi, then try again.";
+        } else if (kind === "network") {
+            text = "Your internet connection looks available, but the school server could not be reached. Please try again in a moment.";
+        } else if (kind === "server-error") {
+            text = /database/i.test(message)
+                ? message
+                : "The school server is reachable, but it is temporarily unavailable. Please try again shortly.";
+        } else if (kind === "invalid-response") {
+            text = "The school server returned an unreadable response. Please try again.";
+        } else if (message && !/failed to fetch|networkerror/i.test(message)) {
+            /* A real message from the server (or the page itself) is kept
+               exactly as-is; it is never replaced with a connection guess. */
+            text = message;
+        } else {
+            text = deviceOffline()
+                ? "No internet connection detected on this device. Turn on mobile data or Wi-Fi, then try again."
+                : "A school request could not be completed. Please try again.";
+        }
+        return { kind: kind, message: text, offline: kind === "offline" || deviceOffline() && kind === "unknown" };
+    }
+
     function timeoutError(url, ms) {
         var err = new Error("The request to " + requestLabel(url) + " took too long. Please try again.");
         err.name = "TimeoutError";
         err.code = "AMS_REQUEST_TIMEOUT";
         err.timeoutMs = ms;
-        return err;
+        return annotate(err, "timeout");
     }
 
     /* A promise deadline is also used for response-body parsing.  The race
@@ -51,7 +106,7 @@
                 var err = new Error((label || "Request") + " took too long. Please try again.");
                 err.name = "TimeoutError";
                 err.code = "AMS_REQUEST_TIMEOUT";
-                reject(err);
+                reject(annotate(err, "timeout"));
             }, ms);
             Promise.resolve().then(function () { return promise; }).then(function (value) {
                 if (done) return;
@@ -122,7 +177,15 @@
         }, function (err) {
             cleanup();
             if (timedOut) throw timeoutError(url, ms);
-            throw err;
+            if (err && err.name === "AbortError" && externalSignal && externalSignal.aborted) {
+                throw annotate(err, "aborted");
+            }
+            /* A rejected fetch means the transport failed before any HTTP
+               answer arrived. It does NOT by itself prove the device has
+               no internet (the server may be down, waking, or resetting
+               connections), so the kind follows what the browser reports
+               about this device, and the message is chosen from that. */
+            throw annotate(err, deviceOffline() ? "offline" : "network");
         });
     }
 
@@ -134,7 +197,7 @@
                 var parseError = new Error("The server returned an unreadable response. Please try again.");
                 parseError.name = "InvalidResponseError";
                 parseError.cause = err;
-                throw parseError;
+                throw annotate(parseError, "invalid-response");
             });
     }
 
@@ -169,6 +232,12 @@
     };
 
     window.amsFetch = amsFetch;
+    window.amsClassifyError = amsClassifyError;
+    window.amsErrorMessage = function (err, fallback) {
+        var classified = amsClassifyError(err);
+        if (classified.kind === "unknown") return fallback || classified.message;
+        return classified.message;
+    };
     window.amsWithTimeout = withDeadline;
     window.amsParseJSON = amsParseJSON;
     window.amsFetchJSON = function (url, options) {
@@ -189,7 +258,9 @@
         window.addEventListener("unhandledrejection", function (event) {
             var err = event && event.reason;
             if (!err || (err.code !== "AMS_REQUEST_TIMEOUT" && err.name !== "TimeoutError" && err.name !== "InvalidResponseError")) return;
-            window.amsShowError("A school request could not be completed. Check your connection and try again.");
+            /* FIX (connectivity): name the actual failure. A timeout is a
+               slow/waking server, not evidence about the user's internet. */
+            window.amsShowError(amsClassifyError(err).message);
         });
     }
 })();

@@ -10,6 +10,9 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.graphics.Color;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -264,10 +267,33 @@ public class MainActivity extends BridgeActivity {
             @Override
             public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
                 if (request != null && request.isForMainFrame()) {
+                    // A superseded navigation (the user tapped another link
+                    // while this one was loading) is not a failure at all.
+                    if (error != null && error.getErrorCode() == -5 /* ERROR_ABORTED */) {
+                        super.onReceivedError(view, request, error);
+                        return;
+                    }
                     Uri failingUri = request.getUrl();
                     String host = failingUri != null && failingUri.getHost() != null ? failingUri.getHost() : "";
                     if (!"localhost".equalsIgnoreCase(host)) {
-                        view.loadUrl(LOCAL_OFFLINE_URL);
+                        if (isDeviceOffline()) {
+                            // Genuinely no network on this phone: the
+                            // offline page is the honest answer.
+                            view.loadUrl(LOCAL_OFFLINE_URL);
+                        } else {
+                            // The phone HAS a network, but the school
+                            // server could not be reached (waking,
+                            // restarting, or resetting the connection).
+                            // Go back to the branded connecting screen --
+                            // which probes with a bounded deadline, names
+                            // the real failure, and continues by itself --
+                            // instead of falsely declaring the phone
+                            // offline. The original path is preserved.
+                            String path = failingUri != null && failingUri.getPath() != null ? failingUri.getPath() : "/";
+                            String query = failingUri != null ? failingUri.getEncodedQuery() : null;
+                            if (query != null && !query.isEmpty()) path = path + "?" + query;
+                            view.loadUrl(LOCAL_SPLASH_URL + "?path=" + Uri.encode(path));
+                        }
                         return;
                     }
                 }
@@ -283,6 +309,8 @@ public class MainActivity extends BridgeActivity {
                     if (status == 502 || status == 503 || status == 504) {
                         Uri failingUri = request.getUrl();
                         String path = failingUri != null && failingUri.getPath() != null ? failingUri.getPath() : "/";
+                        String query = failingUri != null ? failingUri.getEncodedQuery() : null;
+                        if (query != null && !query.isEmpty()) path = path + "?" + query;
                         view.loadUrl(LOCAL_SPLASH_URL + "?path=" + Uri.encode(path));
                         return;
                     }
@@ -347,6 +375,27 @@ public class MainActivity extends BridgeActivity {
         WebHistoryItem prevItem = history.getItemAtIndex(prevIndex);
         if (prevItem == null || prevItem.getUrl() == null) return false;
         return !prevItem.getUrl().startsWith(LOCAL_SPLASH_URL);
+    }
+
+    /**
+     * True only when this device itself has no usable network. A WebView
+     * load error on its own proves nothing about the device's internet:
+     * the school server being asleep, restarting or unreachable produces
+     * the same error. ConnectivityManager distinguishes the two so the
+     * offline page is shown only for a genuinely offline phone.
+     */
+    private boolean isDeviceOffline() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return false;
+            Network network = cm.getActiveNetwork();
+            if (network == null) return true;
+            NetworkCapabilities caps = cm.getNetworkCapabilities(network);
+            if (caps == null) return true;
+            return !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+        } catch (Exception ignored) {
+            return false;
+        }
     }
 
     private void handleShortcutIntent(Intent intent) {

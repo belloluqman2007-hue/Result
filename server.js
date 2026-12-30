@@ -189,6 +189,43 @@ app.get("/api/app-config", (req, res) => {
     });
 });
 
+/* ======================================================================
+   Liveness / readiness probes — registered BEFORE the session middleware
+   on purpose. These handlers only read the startup manager's in-memory
+   verdict; they must never touch the database, a session row or a
+   device token. Previously they sat at the very bottom of this file,
+   behind express-session and the remembered-device middleware, so a
+   probe that carried the school's cookies could be made to wait on
+   database lookups (and appear to hang) even though the answer was
+   already known in memory. Render's health check (/api/health) is a
+   liveness probe and always answers 200 quickly; /api/readiness is the
+   hard gate: 200 only when the essential startup tasks have succeeded
+   (or background recovery has since completed them), otherwise 503
+   with the real failure in `error`. `database` names the same state
+   for clients: "ready" | "initializing" | "unavailable". Nothing here
+   queries PostgreSQL, so a sick database can make readiness *fail
+   honestly* but can never make it hang or falsely pass.
+====================================================================== */
+function amsProbePayload() {
+    const status = startup.getStatus();
+    return {
+        ready: Boolean(status.criticalReady),
+        database: status.criticalReady ? "ready" : (status.state === "starting" ? "initializing" : "unavailable"),
+        initialization: status.state,
+        optionalPending: status.optionalPending,
+        error: status.criticalError
+    };
+}
+app.get("/api/health", (req, res) => {
+    res.set("Cache-Control", "no-store");
+    res.status(200).json(Object.assign({ ok: true }, amsProbePayload()));
+});
+app.get("/api/readiness", (req, res) => {
+    const payload = amsProbePayload();
+    res.set("Cache-Control", "no-store");
+    res.status(payload.ready ? 200 : 503).json(Object.assign({ ok: payload.ready }, payload));
+});
+
 app.get("/download/app.apk", (req, res) => {
     const customApkUrl = String(process.env.APK_DOWNLOAD_URL || "").trim();
     if (customApkUrl) {
@@ -484,7 +521,22 @@ if (isProduction && !process.env.SESSION_SECRET) {
     process.exit(1);
 }
 
-app.use(session({
+/* FIX (connectivity): plain static assets and the public probes never
+   need a session, so they must never pay for a session-store database
+   lookup. Previously express-session ran for EVERY request — including
+   each CSS/JS/image subresource of a page and the readiness probes —
+   so a returning visitor (who always sends the session cookie) had
+   every asset queued behind a database read, and measurements of
+   /api/readiness inherited that wait. Only GET/HEAD asset requests
+   skip the session; every page, API call and write still gets one,
+   and the remembered-device middleware below keeps its own skip list
+   for the same assets. */
+const AMS_SESSION_SKIP_PATH = /^(?:\/(?:css|js|images|icons|uploads|templates|sql)\/)|^\/(?:sw\.js|manifest\.webmanifest|robots\.txt|sitemap\.xml|favicon[^/]*|api\/health|api\/readiness|api\/app-config)\b/i;
+function amsIsStatelessAssetRequest(req) {
+    if (req.method !== "GET" && req.method !== "HEAD") return false;
+    return AMS_SESSION_SKIP_PATH.test(req.path || "");
+}
+const amsSessionMiddleware = session({
     secret: process.env.SESSION_SECRET || "local-dev-only-insecure-secret-change-me",
     store: sessionStore, // pack 25: MySQL-backed sessions
     resave: false,
@@ -499,7 +551,11 @@ app.use(session({
         httpOnly: true,
         sameSite: "lax"
     }
-}));
+});
+app.use(function (req, res, next) {
+    if (amsIsStatelessAssetRequest(req)) return next();
+    return amsSessionMiddleware(req, res, next);
+});
 
 /* ======================================================================
    NEW (owner: "I can't be logging in every time I want to access the app")
@@ -1336,7 +1392,24 @@ app.use((req, res, next) => {
     const relPath = urlPath.replace(/^\//, "");
     const abs = path.join(__dirname, relPath);
     if (fs.existsSync(abs)) return next();          // file alive - normal static serve
-    tryRestoreImage(relPath, imageDbSources, 0, (restored) => next()); // rebuilt or not - continue either way
+    /* FIX (connectivity): the database restore is optional dressing for
+       a static file — bound it. Without a deadline, a missing signature
+       or photo waited on up to five sequential database reads (each
+       with its own retries) before the request could proceed at all. */
+    let settled = false;
+    let restoreTimer = null;
+    const proceed = () => {
+        if (settled) return;
+        settled = true;
+        if (restoreTimer) clearTimeout(restoreTimer);
+        next();
+    };
+    restoreTimer = setTimeout(() => {
+        console.warn("[images] database restore timed out for " + relPath + "; serving what is on disk.");
+        proceed();
+    }, 3000);
+    if (restoreTimer.unref) restoreTimer.unref();
+    tryRestoreImage(relPath, imageDbSources, 0, () => proceed()); // rebuilt or not - continue either way
 });
 
 /* FIX (pack 20): save-image queries now also store the bytes in the
@@ -12496,34 +12569,12 @@ function startHttpServer() {
     return server;
 }
 
-// Render's health check is a liveness probe, not a database-readiness gate.
-// Returning 503 while the database is merely starting can make Render restart
-// a healthy process before initialization has had a chance to finish.  The
-// separate readiness probe below is available to orchestrators that need a
-// hard database gate.
-app.get("/api/health", (req, res) => {
-    const status = startup.getStatus();
-    res.set("Cache-Control", "no-store");
-    res.status(200).json({
-        ok: true,
-        ready: status.criticalReady,
-        initialization: status.state,
-        optionalPending: status.optionalPending,
-        error: status.criticalError
-    });
-});
-
-app.get("/api/readiness", (req, res) => {
-    const status = startup.getStatus();
-    res.set("Cache-Control", "no-store");
-    res.status(status.criticalReady ? 200 : 503).json({
-        ok: status.criticalReady,
-        ready: status.criticalReady,
-        initialization: status.state,
-        optionalPending: status.optionalPending,
-        error: status.criticalError
-    });
-});
+/* /api/health and /api/readiness are registered near the top of this
+   file, BEFORE the session middleware, so they answer from the startup
+   manager's in-memory verdict and can never wait on the database.
+   (They used to be registered here, after every database-backed
+   middleware, which let a cookie-bearing probe stall behind session
+   and device-token lookups while the database was unreachable.) */
 
 /* ==================================================================
    PostgreSQL updated_at triggers.  CREATE TRIGGER is attempted only

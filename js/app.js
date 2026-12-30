@@ -29,7 +29,10 @@ function checkAuth() {
         })
         .catch(error => {
             console.log(error);
-            if (window.amsShowError) window.amsShowError("Could not verify the school session. Check your connection and try again.");
+            if (window.amsShowError) {
+                var why = window.amsClassifyError ? window.amsClassifyError(error).message : "";
+                window.amsShowError("Could not verify the school session. " + why);
+            }
         });
 }
 
@@ -1102,7 +1105,10 @@ document.addEventListener("DOMContentLoaded", function () {
         })
         .catch(error => {
             console.log(error);
-            if (window.amsShowError) window.amsShowError("Could not load the dashboard summary. Check your connection and try again.");
+            if (window.amsShowError) {
+                var why2 = window.amsClassifyError ? window.amsClassifyError(error).message : "";
+                window.amsShowError("Could not load the dashboard summary. " + why2);
+            }
         });
 
 });

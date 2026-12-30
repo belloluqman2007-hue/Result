@@ -74,5 +74,11 @@
     <p>No internet connection detected. Your school data is safe in the cloud &mdash; please check your network and try again.</p>
     <button onclick="window.location.reload()">Try Again</button>
   </div>
+  <script>
+    /* FIX (connectivity): this page is shown by sw.js ONLY when the device
+       itself reports it is offline. As soon as the connection returns,
+       reload automatically instead of leaving the user on this screen. */
+    window.addEventListener("online", function () { window.location.reload(); });
+  </script>
 </body>
 </html>

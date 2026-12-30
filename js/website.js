@@ -67,7 +67,12 @@
           form.reset();
         }
       })
-      .catch(function () { show("Network error - please check your internet and try again.", false); })
+      .catch(function (error) {
+        /* connectivity fix: a slow school database/server is not the
+           visitor's internet — say what actually happened. */
+        var classified = window.amsClassifyError ? window.amsClassifyError(error) : null;
+        show(classified && classified.kind !== "unknown" ? classified.message : "The enquiry could not be sent just now. Please try again, or call the school office.", false);
+      })
       .finally(function () {
         btn.disabled = false;
         btn.textContent = "\u{1F4E8} Send Enquiry";
@@ -222,9 +227,12 @@
             "I could not answer just now - please try again, or use the contact details at the bottom of the page.", true);
         }
       })
-      .catch(function () {
+      .catch(function (error) {
         typing(false);
-        bubble("assistant", "No connection right now - please check your data and try again.", true);
+        var classified = window.amsClassifyError ? window.amsClassifyError(error) : null;
+        bubble("assistant", classified && classified.kind !== "unknown"
+          ? classified.message
+          : "I could not reach the school assistant just now - please try again in a moment.", true);
       })
       .finally(function () { busy = false; });
   }
