@@ -17,7 +17,7 @@
    ==================================================================== */
 
 // FIX (pack 106): refresh the shared full sidebars and quick navigation on every role section.
-const CACHE_NAME = "ameenullah-shell-v77" // CHANGED (stay-signed-in pack): one sign-in per device - login.html / js/login.js / portal-login.html / js/portal-login.js / settings.html / mobile splash now auto-continue a signed-in device instead of showing a login form (server: auth-remember.js + /app-start). Bump so phones drop the old login pages // PREVIOUS: v74 // CHANGED (mobile app pack): Android APK + /api/app-config + /download/app.apk + website Download Android App button + native WebView guard in js/pwa.js // PREVIOUS (pack 114 - exam save icon + per-page font/spacing + selected words): a floating Save icon now sits on the exam space (plus Ctrl/Cmd+S and a Save in Step 1, Step 2 and the Exam Space panel) - a blank title is auto-filled, a missing detail opens Step 1, and an empty paper still saves; font size and spacing are stored PER PAGE (data-page-font-pt / data-page-spacing inside the saved HTML) so changing one page never restyles the other pages or another exam in the booklet; and highlighting words and pressing A+ / A- (or picking a word size) resizes ONLY those words, with the enlargement surviving later page-size changes. Bump so phones drop the old js/exam.js + css/exam.css // PREVIOUS (pack 113 - exam question order): typing inside an earlier question no longer throws it to the bottom of the page (the "jumping up and down" from the third question on), and "Duplicate" now copies the questions + cover instead of producing a blank paper. Bump so phones drop the old js/exam.js // PREVIOUS (pack 112): picking a student on the scores page now puts the score entered BEFORE back on the form (and lists it in the table), saving UPDATEs that row instead of adding a duplicate, the batch tab opens with the remembered class already filled with its saved scores, and /save-result / /search-result never keep two rows for the same student/term/session/subject - bump so phones drop the old scores.html / js/app.js / js/scores-batch.js / server responses // PREVIOUS (pack 111): the batch entry Save bar is no longer covered by the bottom quick-nav and the student/subject pickers are no longer rebuilt on top of themselves // PREVIOUS (pack 111 base = timetable signature fix): the الجدول الدراسي sheet now stamps the school's saved Principal + Head Teacher signatures. Bump so phones drop the old timetable js/css and the stale signature images // PREVIOUS (pack 108): the Mark Register never 500s any more - every attendance query now reads the real schema first (missing attendance table / missing class_name, att_date, status or marked_by column / mixed collations all handled), the register route no longer needs attendance.class_name at all, saved marks merge in JS, and if the marks half still fails the class list is drawn with everyone Present; the page now shows the database's own sentence instead of "status 500" and recovers from the class list on any failure; csrf.js names the failing URL in the console and retries idempotent GETs on 500/502/503/504 too. Bump so phones drop the old register code // const PRECACHE = ["offline.html", "images/LOGO.JPG", "icons/icon-192.png"];
+const CACHE_NAME = "ameenullah-shell-v78" // CHANGED (stay-signed-in pack): one sign-in per device - login.html / js/login.js / portal-login.html / js/portal-login.js / settings.html / mobile splash now auto-continue a signed-in device instead of showing a login form (server: auth-remember.js + /app-start). Bump so phones drop the old login pages // PREVIOUS: v74 // CHANGED (mobile app pack): Android APK + /api/app-config + /download/app.apk + website Download Android App button + native WebView guard in js/pwa.js // PREVIOUS (pack 114 - exam save icon + per-page font/spacing + selected words): a floating Save icon now sits on the exam space (plus Ctrl/Cmd+S and a Save in Step 1, Step 2 and the Exam Space panel) - a blank title is auto-filled, a missing detail opens Step 1, and an empty paper still saves; font size and spacing are stored PER PAGE (data-page-font-pt / data-page-spacing inside the saved HTML) so changing one page never restyles the other pages or another exam in the booklet; and highlighting words and pressing A+ / A- (or picking a word size) resizes ONLY those words, with the enlargement surviving later page-size changes. Bump so phones drop the old js/exam.js + css/exam.css // PREVIOUS (pack 113 - exam question order): typing inside an earlier question no longer throws it to the bottom of the page (the "jumping up and down" from the third question on), and "Duplicate" now copies the questions + cover instead of producing a blank paper. Bump so phones drop the old js/exam.js // PREVIOUS (pack 112): picking a student on the scores page now puts the score entered BEFORE back on the form (and lists it in the table), saving UPDATEs that row instead of adding a duplicate, the batch tab opens with the remembered class already filled with its saved scores, and /save-result / /search-result never keep two rows for the same student/term/session/subject - bump so phones drop the old scores.html / js/app.js / js/scores-batch.js / server responses // PREVIOUS (pack 111): the batch entry Save bar is no longer covered by the bottom quick-nav and the student/subject pickers are no longer rebuilt on top of themselves // PREVIOUS (pack 111 base = timetable signature fix): the الجدول الدراسي sheet now stamps the school's saved Principal + Head Teacher signatures. Bump so phones drop the old timetable js/css and the stale signature images // PREVIOUS (pack 108): the Mark Register never 500s any more - every attendance query now reads the real schema first (missing attendance table / missing class_name, att_date, status or marked_by column / mixed collations all handled), the register route no longer needs attendance.class_name at all, saved marks merge in JS, and if the marks half still fails the class list is drawn with everyone Present; the page now shows the database's own sentence instead of "status 500" and recovers from the class list on any failure; csrf.js names the failing URL in the console and retries idempotent GETs on 500/502/503/504 too. Bump so phones drop the old register code // const PRECACHE = ["offline.html", "images/LOGO.JPG", "icons/icon-192.png"];
 
 /* FIX (report-search repair): this PRECACHE definition had been swallowed
    into the one-line CACHE_NAME comment above (it sits after "//" on that
@@ -49,6 +49,15 @@ const CODE_TIMEOUT_MS = (typeof self.__AMS_SW_CODE_TIMEOUT_MS === "number" && se
   ? self.__AMS_SW_CODE_TIMEOUT_MS : 8000;
 const STATIC_TIMEOUT_MS = (typeof self.__AMS_SW_STATIC_TIMEOUT_MS === "number" && self.__AMS_SW_STATIC_TIMEOUT_MS > 0)
   ? self.__AMS_SW_STATIC_TIMEOUT_MS : 8000;
+/* FIX (connectivity v78): after the first navigation wait times out
+   while the device is online, one quick /api/readiness probe tells a
+   slow-but-awake server (poor mobile link) apart from a still-waking
+   one. Awake -> retry the page once with the longer allowance; still
+   waking -> the auto-retry page, which keeps polling by itself. */
+const NAV_RETRY_TIMEOUT_MS = (typeof self.__AMS_SW_NAV_RETRY_TIMEOUT_MS === "number" && self.__AMS_SW_NAV_RETRY_TIMEOUT_MS > 0)
+  ? self.__AMS_SW_NAV_RETRY_TIMEOUT_MS : 30000;
+const PROBE_TIMEOUT_MS = (typeof self.__AMS_SW_PROBE_TIMEOUT_MS === "number" && self.__AMS_SW_PROBE_TIMEOUT_MS > 0)
+  ? self.__AMS_SW_PROBE_TIMEOUT_MS : 5000;
 
 // Only these file types are ever cached (static assets only).
 const STATIC_EXT = /\.(css|js|png|jpe?g|gif|svg|webp|ico|woff2?|webmanifest)$/i;
@@ -219,7 +228,24 @@ async function handleNavigation(req) {
     if (deviceReportsOffline()) {
       const offline = await caches.match("offline.html").catch(function () { return null; });
       if (offline) return offline;
+      return wakingPageResponse();
     }
+    /* Device online: the server may be awake but this page fetch slow
+       (cold-start tail or poor mobile link). Probe readiness once,
+       quickly: if the server is actually ready, retry the page with a
+       longer allowance instead of bouncing the user between the
+       auto-retry page and reloads. If it is still waking (or the
+       probe itself fails), the auto-retry page takes over and keeps
+       polling until the server is ready. */
+    try {
+      const probe = await fetchWithTimeout("/api/readiness", PROBE_TIMEOUT_MS, true);
+      if (probe && probe.ok) {
+        const retry = await fetchWithTimeout(req, NAV_RETRY_TIMEOUT_MS, false);
+        if (retry && retry.status !== 502 && retry.status !== 503 && retry.status !== 504) {
+          return retry;
+        }
+      }
+    } catch (probeErr) { /* still waking / unreachable: auto-retry page below */ }
     return wakingPageResponse();
   }
 }

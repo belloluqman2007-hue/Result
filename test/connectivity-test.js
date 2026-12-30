@@ -195,6 +195,8 @@ function loadServiceWorker(fetchImpl, opts) {
   ctx.location = { origin: "https://school.example", href: "https://school.example/sw.js" };
   ctx.addEventListener = (type, fn) => { handlers[type] = fn; };
   if (options.navTimeout) ctx.__AMS_SW_NAV_TIMEOUT_MS = options.navTimeout;
+  if (options.navRetryTimeout) ctx.__AMS_SW_NAV_RETRY_TIMEOUT_MS = options.navRetryTimeout;
+  if (options.probeTimeout) ctx.__AMS_SW_PROBE_TIMEOUT_MS = options.probeTimeout;
   if (options.codeTimeout) ctx.__AMS_SW_CODE_TIMEOUT_MS = options.codeTimeout;
   if (options.staticTimeout) ctx.__AMS_SW_STATIC_TIMEOUT_MS = options.staticTimeout;
   vm.createContext(ctx);
@@ -275,11 +277,49 @@ async function serviceWorkerTests() {
 
   // online + fetch HANGS forever -> bounded wait, then waking page (not a hang)
   {
-    const sw = loadServiceWorker(() => new Promise(() => {}), { navTimeout: 40 });
+    const sw = loadServiceWorker(() => new Promise(() => {}),
+      { navTimeout: 40, probeTimeout: 40, navRetryTimeout: 40 });
     const res = await withDeadline(sw.invoke(navReq()), 3000, "hanging navigation");
     const body = await res.text();
     assert.match(body, /\/api\/readiness/);
     console.log("  ok - hanging navigation times out into the auto-retry page");
+  }
+
+  // online + first page fetch hangs but the server IS ready (slow link):
+  // the readiness probe succeeds and the page is retried once with a
+  // longer allowance instead of bouncing off the auto-retry page
+  {
+    let navCalls = 0;
+    const sw = loadServiceWorker((input) => {
+      const u = String((input && input.url) || input);
+      if (u.includes("/api/readiness")) return Promise.resolve(new Response("{}", { status: 200 }));
+      navCalls += 1;
+      return navCalls === 1
+        ? new Promise(() => {})
+        : Promise.resolve(new Response("<html>slow homepage</html>", { status: 200 }));
+    }, { navTimeout: 40, probeTimeout: 40, navRetryTimeout: 500 });
+    const res = await withDeadline(sw.invoke(navReq()), 3000, "slow navigation retry");
+    assert.strictEqual(res.status, 200);
+    assert.match(await res.text(), /slow homepage/);
+    assert.strictEqual(navCalls, 2, "page fetched twice: bounded wait, then one longer retry");
+    console.log("  ok - slow-but-awake server: readiness probe passes, page retried once and delivered");
+  }
+
+  // online + page hangs and readiness says not-ready (still waking):
+  // no retry storm — the auto-retry page takes over
+  {
+    let navCalls = 0;
+    const sw = loadServiceWorker((input) => {
+      const u = String((input && input.url) || input);
+      if (u.includes("/api/readiness")) return Promise.resolve(new Response("{}", { status: 503 }));
+      navCalls += 1;
+      return new Promise(() => {});
+    }, { navTimeout: 40, probeTimeout: 40, navRetryTimeout: 40 });
+    const res = await withDeadline(sw.invoke(navReq()), 3000, "waking navigation");
+    const body = await res.text();
+    assert.match(body, /school server is taking a little while/i);
+    assert.strictEqual(navCalls, 1, "no page retry while the server reports not-ready");
+    console.log("  ok - still-waking server: single bounded wait, then the auto-retry page (no retry loop)");
   }
 
   // offline + fetch hangs -> bounded wait, then offline page
@@ -318,6 +358,37 @@ async function serviceWorkerTests() {
   const offlineHtml = read("offline.html");
   assert.match(offlineHtml, /addEventListener\("online"/, "offline page auto-reloads on reconnect");
   console.log("  ok - offline page reloads itself when the connection returns");
+
+  // the auto-retry (waking) page's inline script actually runs: it polls
+  // readiness and reloads the requested page by itself once ready
+  {
+    const sw = loadServiceWorker(() => Promise.reject(new TypeError("Failed to fetch")));
+    const res = await sw.invoke(navReq());
+    const body = await res.text();
+    const m = body.match(/<script>([\s\S]*?)<\/script>/);
+    assert.ok(m, "waking page carries its polling script");
+    let calls = 0;
+    let reloaded = false;
+    const listeners = {};
+    const wctx = {
+      navigator: { onLine: true },
+      document: { getElementById: () => ({ textContent: "" }) },
+      setTimeout: (fn) => { fn(); return 0; },
+      clearTimeout: () => {},
+      AbortController: class { constructor() { this.signal = {}; } abort() {} },
+      fetch: () => { calls += 1; return Promise.resolve({ ok: calls >= 2, status: calls >= 2 ? 200 : 503 }); }
+    };
+    wctx.window = wctx;
+    wctx.location = { reload: () => { reloaded = true; } };
+    wctx.addEventListener = (ev, fn) => { listeners[ev] = fn; };
+    vm.createContext(wctx);
+    vm.runInContext(m[1], wctx, { filename: "waking-page.js" });
+    await sleep(60);
+    assert.ok(calls >= 2, "waking page keeps polling readiness (calls=" + calls + ")");
+    assert.strictEqual(reloaded, true, "waking page reloads itself once readiness is ok");
+    assert.strictEqual(typeof listeners.online, "function", "waking page reloads on reconnect");
+    console.log("  ok - auto-retry page script executes: polls readiness and reloads itself when ready");
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -606,6 +677,40 @@ function androidShellTests() {
 }
 
 /* ------------------------------------------------------------------ */
+/* 5. service-worker update path (phones stuck on an old worker)       */
+/* ------------------------------------------------------------------ */
+function swUpdatePathTests() {
+  console.log("\n[5] service-worker update path — stale workers escape on the next load");
+
+  const server = read("server.js");
+  const routeIdx = server.indexOf('app.get("/sw.js"');
+  const staticIdx = server.indexOf("express.static(__dirname)");
+  assert.ok(routeIdx !== -1, "server has a dedicated /sw.js route");
+  assert.ok(staticIdx !== -1 && routeIdx < staticIdx, "/sw.js route is registered before express.static");
+  const routeBlock = server.slice(routeIdx, staticIdx);
+  assert.match(routeBlock, /Cache-Control", "no-cache"/, "/sw.js is served no-cache so update checks fetch fresh bytes");
+  console.log("  ok - server.js: /sw.js served no-cache before static");
+
+  assert.match(read("sw.js"), /ameenullah-shell-v78/, "worker cache bumped so installed workers replace their shell");
+  console.log("  ok - sw.js: cache ameenullah-shell-v78");
+
+  const pwa = read("js/pwa.js");
+  assert.match(pwa, /registerSw\(\);/, "registration runs immediately, not gated on window load");
+  assert.doesNotMatch(pwa, /addEventListener\("load"/, "no load-gated registration left");
+  assert.match(pwa, /\.update\(\)/, "explicit update() check after registering");
+  assert.match(pwa, /controllerchange/, "page reloads once when a new worker takes control");
+  assert.match(pwa, /visibilitychange/, "update re-checked when the page becomes visible again");
+  console.log("  ok - js/pwa.js: immediate register + forced update checks + reload on takeover");
+
+  const offline = read("offline.html");
+  assert.match(offline, /serviceWorker[\s\S]*?register\("sw\.js"/, "offline page registers the worker");
+  assert.match(offline, /\.update\(\)/, "offline page forces an update check");
+  assert.match(offline, /controllerchange/, "offline page reloads when a new worker takes control");
+  assert.match(offline, /\/api\/readiness/, "offline page polls readiness to recover by itself");
+  console.log("  ok - offline.html: self-updating, recovers without the user tapping anything");
+}
+
+/* ------------------------------------------------------------------ */
 (async function main() {
   await serviceWorkerTests();
   await fetchStackTests();
@@ -613,6 +718,7 @@ function androidShellTests() {
   await hangingDatabaseTests();
   await recoveryTests();
   androidShellTests();
+  swUpdatePathTests();
   console.log("\nconnectivity tests: all groups passed");
 })().catch((err) => {
   console.error(err && err.stack || err);
